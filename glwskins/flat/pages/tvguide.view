@@ -141,29 +141,32 @@ widget(container_z, {
     });
   });
 
-  // ---- digit zap: number being typed (bottom right) ----
-  widget(container_x, {
-    align: right;
+  // ---- digit zap: number being typed (right center) ----
+  widget(container_y, {
+    align: center;
     hidden: $self.model.numinput == "";
 
-    widget(container_z, {
-      padding: [0.9em, 0.5em];
+    widget(container_x, {
+      height: 4em;
       margin: 1em;
+      align: right;
 
-      widget(quad, {
-        color: [0.11, 0.13, 0.16];
-        alpha: 0.95;
-      });
-      widget(border, {
-        border: 0.06em;
-        color: [0.13, 0.59, 0.95];
-      });
+      widget(container_z, {
+        widget(quad, {
+          color: [0.11, 0.13, 0.16];
+          alpha: 0.95;
+        });
 
-      widget(label, {
-        caption: $self.model.numinput;
-        size: 2.2em;
-        color: 1;
-        align: center;
+        widget(container_y, {
+          padding: [0.9em, 0.5em];
+
+          widget(label, {
+            caption: $self.model.numinput;
+            size: 2.2em;
+            color: 1;
+            align: center;
+          });
+        });
       });
     });
   });
@@ -346,15 +349,6 @@ widget(container_z, {
       widget(quad, {
         color: [0.05, 0.06, 0.08];
         alpha: 0.94;
-      });
-
-      // accent thread on the top edge
-      widget(container_y, {
-        align: top;
-        widget(quad, {
-          height: 0.08em;
-          color: [0.13, 0.59, 0.95];
-        });
       });
 
       widget(container_x, {
@@ -558,6 +552,8 @@ widget(container_z, {
     });
 
     widget(container_y, {
+      padding: [0, 0, 0,
+                select($view.focused.metadata.winstart > 0, 4.6em, 0)];
 
       // ---- time ruler ----
       widget(container_z, {
@@ -700,6 +696,8 @@ widget(container_z, {
               XcCellHair();
 
               widget(container_y, {
+
+                space(1);
 
                 widget(label, {
                   caption: select($self.metadata.empty,
