@@ -26,7 +26,16 @@
 
   <!-- TV Input Framework: read the system channel/program guide
        populated by the device's TV input apps (tuner, IPTV). Needed
-       for the "Live TV" service to list and tune channels. -->
+       for the "Live TV" service to list and tune channels.
+       READ_TV_LISTINGS is the one the TvProvider actually checks for
+       third-party callers: without it queries only ever match rows
+       owned by the calling package itself (we own none) — searchable
+       channels and their programs stay invisible. It is a dangerous
+       permission, requested at runtime when the provider-backed Live
+       TV list opens. ACCESS_ALL_EPG_DATA is signature|privileged and
+       never granted to sideloaded builds; kept for privileged installs
+       only. -->
+  <uses-permission android:name="android.permission.READ_TV_LISTINGS"/>
   <uses-permission android:name="com.android.providers.tv.permission.READ_EPG_DATA"/>
   <uses-permission android:name="com.android.providers.tv.permission.ACCESS_ALL_EPG_DATA"/>
 

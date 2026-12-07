@@ -53,10 +53,10 @@ session.
 1. **`TvContract.Channels`** — the standard TIF provider. Populated
    automatically on normal Android TVs once you've done a channel
    scan in the device's own tuner app (Live Channels, vendor TV app).
-   Reading rows written by *another* package requires the privileged
-   `ACCESS_ALL_EPG_DATA` permission, which normal apps don't get —
-   that's why on operator boxes the provider often reads back empty
-   even though the box can tune channels.
+   Rows written by *another* package are visible to Movian when they
+   are marked `searchable` and Movian holds `READ_TV_LISTINGS`;
+   unmarked rows remain limited to the owning package or privileged
+   apps with `ACCESS_ALL_EPG_DATA`.
 2. **Sidecar** — only in *Automatic* mode (below): when the provider
    returns zero channels, the fixed
    `<externalFilesDir>/tv_channels.json` is merged in. The resolved
@@ -191,17 +191,50 @@ signature.
 
 ## EPG
 
-Priority order:
+On Android TV the vendor's input service can parse guide data (EIT)
+from the broadcast stream and write it into `TvContract.Programs`.
+Movian queries the readable provider rows in one pass, groups them by
+`channelId`, and uses them in both the channel-list EPG panel and the
+full-screen sidebar. Native provider rows win per channel; XMLTV is
+used only for channels with no valid native rows.
 
-1. `TvContract.Programs` — only when the channel rows are readable
-   (your own input, or a privileged build). Almost never on vendor
-   boxes.
-2. XMLTV feed — `epgUrl` from the sidecar, cached once per run and
-   shared by both TV pages.
+Provider access is still firmware-dependent: rows written by another
+package are visible only when they are marked `searchable` and Movian
+holds `READ_TV_LISTINGS` (requested at runtime when Live TV opens).
+Rows not marked searchable remain limited to the owning package or
+privileged apps with `ACCESS_ALL_EPG_DATA`. Native matching also
+requires the channel entry to carry the real `TvContract` rowid —
+vendor-internal ids copied into a channel-list file can tune, but do
+not necessarily match `Programs.channel_id`.
 
-Each channel's panel shows the programme currently on air first,
-then the following ~24 h. The guide is matched by channel name —
-keep sidecar names close to the feed's display names for best hits.
+The XMLTV fallback is configured in
+**Settings → Live TV → EPG URL (XMLTV)**: paste the URL, leave and
+reopen Live TV — the guide is re-downloaded from scratch. Plain
+`.xml` and gzipped `.xml.gz` feeds both work. For Italian channels,
+for example:
+
+```
+https://epgshare01.online/epgshare01/epg_ripper_IT1.xml.gz
+```
+
+(a community feed, rebuilt daily, ~4 days ahead). Any other XMLTV
+source works the same — pick one covering your country/bouquet.
+
+The feed URL itself resolves in this order:
+
+1. The value from *Settings → Live TV* (kvstore `epgUrl` — also
+   primed when a sidecar or channel-list file carries one).
+2. The sidecar `tv_channels.json`'s `epgUrl` key — a fallback
+   default only; a user-entered value always wins.
+
+The XMLTV guide is fetched once per run and shared by both TV pages;
+each channel's panel shows the programme currently on air first, then
+the following ~24 h. XMLTV matching is by channel name and tolerant
+of the usual variations ("Rai 1 HD" matches the feed's "Rai1"; HD/SD/
+4K quality suffixes and punctuation are stripped) — but a feed whose
+names share nothing with the tuned channel names simply won't match.
+In that case keep the channel names in your channel-list file close
+to the feed's display names.
 
 ## Linux / MGOS (DVB)
 
@@ -249,8 +282,9 @@ info overlay.
   broadcaster sends), so the channel list is richest after zapping
   around. No background tuner sweep is done to protect the single
   frontend.
-- Channel LCN and EPG depend on what the vendor exposes; on walled
-  boxes both come from the sidecar + XMLTV.
+- Channel LCN and EPG depend on what the vendor exposes and marks
+  searchable; on fully walled boxes both still come from the sidecar
+  + XMLTV.
 - Vendor feeder URIs are device-specific — a sidecar is not portable
   between different boxes without re-harvesting.
 - On phones/tablets without a `TvInputService` the list shows only a
@@ -260,7 +294,18 @@ info overlay.
 ## Troubleshooting
 
 - **Empty channel list** → check `Tv.listChannels` in logcat; if the
-  provider is empty, drop a sidecar (script `harvest` mode).
+  provider is empty, drop a sidecar (script `harvest` mode). Note the
+  provider also reads empty when the box simply has never completed a
+  channel scan in the vendor tuner app — scan first.
+- **No native EPG on any channel** → check `Tv.programsAll` in
+  logcat. `0/0` means no program rows are visible to Movian (missing
+  grant/searchable rows, or the vendor does not write them); `0/N`
+  means rows exist but none fall in the now→24 h window. Set an
+  XMLTV URL in *Settings → Live TV → EPG URL (XMLTV)* as fallback.
+- **EPG on some channels only** → for native rows, verify that the
+  channel id is the real `TvContract` rowid; for XMLTV rows, compare
+  the channel names with the feed's `display-name`s (see the EPG
+  section).
 - **Channels listed but won't tune** → verify the `uri` format the
   input expects (`adb logcat | grep ComputeFeederUri` while tuning
   the same channel from the vendor app shows the exact feeder URI).

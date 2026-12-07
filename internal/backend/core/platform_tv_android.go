@@ -96,6 +96,11 @@ func (bs *BackendSystem) tvLoadChannels() []tvChannel {
 
 // tvLoadProviderChannels — TvProvider channels via the Java side.
 func (bs *BackendSystem) tvLoadProviderChannels() []tvChannel {
+	if arch.AndroidGetPermission(
+		"android.permission.READ_TV_LISTINGS", true) == 0 {
+		bs.traceSystem.Trace(trace.TRACE_DEBUG, "TV",
+			"READ_TV_LISTINGS denied — provider rows limited")
+	}
 	raw := arch.AndroidTvListChannels()
 	var chans []tvChannel
 	if err := json.Unmarshal([]byte(raw), &chans); err != nil {
@@ -213,11 +218,17 @@ func (bs *BackendSystem) tvEPGURL() string {
 		u = bs.kvstore.UrlOptGetString("tvinput:store",
 			kvstore.DomainPlugin, "epgUrl")
 	}
-	if v := arch.AndroidTvEpgURL(); v != "" {
-		u = v
-		if bs.kvstore != nil {
-			bs.kvstore.UrlOptSet("tvinput:store", kvstore.DomainPlugin,
-				"epgUrl", kvstore.SetString, u)
+	// The Java sidecar is only a fallback default: a user-configured
+	// URL (settings:livetv) must win, or the field would silently
+	// revert on boxes whose vendor ships a discovered-channels
+	// sidecar with its own epgUrl.
+	if u == "" {
+		if v := arch.AndroidTvEpgURL(); v != "" {
+			u = v
+			if bs.kvstore != nil {
+				bs.kvstore.UrlOptSet("tvinput:store", kvstore.DomainPlugin,
+					"epgUrl", kvstore.SetString, u)
+			}
 		}
 	}
 	tvGuideURL = u
@@ -262,21 +273,76 @@ func (bs *BackendSystem) tvGuideGet(chans []tvChannel,
 	return nil
 }
 
-// tvFillChannelEvents — fill each channel's metadata.events triple
-// (list/current/next) from the guide for [now, now+24h].
-func tvFillChannelEvents(pm *propcore.PropManager, ev []chanEvProps,
-	chans []tvChannel, g *epg.Guide) {
-	if g == nil {
-		return
+type tvProgramRow struct {
+	ChannelID   int64  `json:"channelId"`
+	Title       string `json:"title"`
+	Description string `json:"desc"`
+	Start       int64  `json:"start"`
+	Stop        int64  `json:"stop"`
+}
+
+func (bs *BackendSystem) tvLoadNativeEPG() map[int64][]epg.Event {
+	raw := arch.AndroidTvProgramsAll()
+	if raw == "" || raw == "[]" {
+		return nil
 	}
+	var rows []tvProgramRow
+	if err := json.Unmarshal([]byte(raw), &rows); err != nil {
+		bs.traceSystem.Trace(trace.TRACE_ERROR, "TV",
+			"programsAll failed: %v raw=%q", err, raw)
+		return nil
+	}
+	out := make(map[int64][]epg.Event)
+	for i := range rows {
+		if rows[i].ChannelID <= 0 || rows[i].Start <= 0 ||
+			rows[i].Stop <= rows[i].Start {
+			continue
+		}
+		out[rows[i].ChannelID] = append(out[rows[i].ChannelID], epg.Event{
+			Title: rows[i].Title,
+			Desc:  rows[i].Description,
+			Start: rows[i].Start / 1000,
+			Stop:  rows[i].Stop / 1000,
+		})
+	}
+	return out
+}
+
+func tvNativeEventsFor(native map[int64][]epg.Event, ch tvChannel,
+	from, to time.Time) []epg.Event {
+	if ch.ID <= 0 {
+		return nil
+	}
+	lo, hi := from.Unix(), to.Unix()
+	var out []epg.Event
+	for _, e := range native[ch.ID] {
+		if e.Stop <= lo {
+			continue
+		}
+		if e.Start >= hi {
+			break
+		}
+		out = append(out, e)
+	}
+	return out
+}
+
+// tvFillChannelEvents — fill each channel's metadata.events triple
+// (list/current/next) from the native provider schedule when readable,
+// falling back per channel to the XMLTV guide for [now, now+24h].
+func tvFillChannelEvents(pm *propcore.PropManager, ev []chanEvProps,
+	chans []tvChannel, native map[int64][]epg.Event, g *epg.Guide) {
 	now := time.Now()
 	end := now.Add(24 * time.Hour)
 	for i := range chans {
 		if i >= len(ev) || ev[i].list == nil {
 			continue
 		}
-		tvSetEvents(pm, ev[i].list, ev[i].cur, ev[i].next,
-			g.EventsFor(chans[i].Name, now, end), now)
+		evs := tvNativeEventsFor(native, chans[i], now, end)
+		if len(evs) == 0 && g != nil {
+			evs = g.EventsFor(chans[i].Name, now, end)
+		}
+		tvSetEvents(pm, ev[i].list, ev[i].cur, ev[i].next, evs, now)
 	}
 }
 
@@ -399,11 +465,13 @@ func (bs *BackendSystem) tvChannelsPage(propRoot *propcore.Prop) error {
 	focusProp := pm.CreateEx(model, "focusIdx", nil, false, false)
 
 	chEv := tvChannelNodes(pm, nodes, chans)
-	if g := bs.tvGuideGet(chans, func(g *epg.Guide) {
-		tvFillChannelEvents(pm, chEv, chans, g)
-	}); g != nil {
-		tvFillChannelEvents(pm, chEv, chans, g)
+	fillEvents := func(g *epg.Guide) {
+		tvFillChannelEvents(pm, chEv, chans,
+			bs.tvLoadNativeEPG(), g)
 	}
+	fillEvents(bs.tvGuideGet(chans, func(g *epg.Guide) {
+		fillEvents(g)
+	}))
 
 	pip := func() {
 		l, t, r, b := tvPiPRect(pm)
@@ -869,8 +937,9 @@ func (bs *BackendSystem) tvPlayPage(propRoot *propcore.Prop, spec string) error 
 	// left/right) and "tune:<listIndex>" (OSD pick). Retune in place —
 	// no page churn, TvView keeps its session, banner just updates.
 	var trackTicks int32
-	var updateEPG func(ch tvChannel)
-	var updateChannelEPGs func()
+	var updateEPG func(ch tvChannel, native map[int64][]epg.Event)
+	var updateChannelEPGs func(native map[int64][]epg.Event)
+	var refreshEPG func()
 	tuneIdx := func(i int) {
 		if i < 0 || i >= len(chans) {
 			return
@@ -890,70 +959,44 @@ func (bs *BackendSystem) tvPlayPage(propRoot *propcore.Prop, spec string) error 
 		atomic.StoreInt32(&trackTicks, 0)
 		paused = false
 		pm.SetIntEx(pausedProp, nil, 0)
-		updateEPG(ch)
+		updateEPG(ch, bs.tvLoadNativeEPG())
 	}
 
-	// EPG: TvContract.Programs when the provider is readable (rare —
-	// needs privileged perms for other inputs' data), else the shared
-	// XMLTV guide (tvGuideGet caches it across page opens).
-	onGuide := func(g *epg.Guide) {
-		if cur >= 0 {
-			updateEPG(chans[cur])
-		}
-		updateChannelEPGs()
-	}
-	bs.tvGuideGet(chans, onGuide)
-	updateEPG = func(ch tvChannel) {
+	// EPG: TvContract.Programs when the provider is readable, else the
+	// shared XMLTV guide (tvGuideGet caches it across page opens).
+	var onGuide func(*epg.Guide)
+	updateEPG = func(ch tvChannel, native map[int64][]epg.Event) {
 		now := time.Now()
-		var evs []epg.Event
-		if ch.ID != 0 {
-			if raw := arch.AndroidTvPrograms(ch.ID); raw != "" &&
-				raw != "[]" {
-				var rows []struct {
-					Title       string `json:"title"`
-					Description string `json:"desc"`
-					Start       int64  `json:"start"`
-					Stop        int64  `json:"stop"`
-				}
-				if json.Unmarshal([]byte(raw), &rows) == nil {
-					ms, day := now.UnixMilli(),
-						now.Add(24*time.Hour).UnixMilli()
-					for i := range rows {
-						if rows[i].Stop <= ms || rows[i].Start > day {
-							continue
-						}
-						evs = append(evs, epg.Event{
-							Title: rows[i].Title,
-							Desc:  rows[i].Description,
-							Start: rows[i].Start / 1000,
-							Stop:  rows[i].Stop / 1000,
-						})
-					}
-				}
-			}
-		}
+		end := now.Add(24 * time.Hour)
+		evs := tvNativeEventsFor(native, ch, now, end)
 		if len(evs) == 0 {
 			if g := bs.tvGuideGet(chans, onGuide); g != nil {
-				evs = g.EventsFor(ch.Name, now,
-					now.Add(24*time.Hour))
+				evs = g.EventsFor(ch.Name, now, end)
 			}
 		}
 		tvSetEvents(pm, eventsList, eventsCur, eventsNext, evs, now)
 	}
 	// updateChannelEPGs — per-channel rolling schedules (now → +24h)
-	// for the list-focus EPG panel (guide-only; TvProvider programs
-	// only cover the channel the session is tuned to anyway).
-	updateChannelEPGs = func() {
-		tvFillChannelEvents(pm, chEv, chans,
+	// for the list-focus EPG panel.
+	updateChannelEPGs = func(native map[int64][]epg.Event) {
+		tvFillChannelEvents(pm, chEv, chans, native,
 			bs.tvGuideGet(chans, onGuide))
 	}
-	if cur >= 0 {
-		updateEPG(chans[cur])
+	refreshEPG = func() {
+		native := bs.tvLoadNativeEPG()
+		if cur >= 0 {
+			updateEPG(chans[cur], native)
+		}
+		updateChannelEPGs(native)
 	}
+	onGuide = func(g *epg.Guide) {
+		refreshEPG()
+	}
+	bs.tvGuideGet(chans, onGuide)
 	// Fill the per-channel lists right away — when the guide is
 	// already cached (e.g. fetched by the channel list page) onGuide
 	// never fires and the OSD EPG panel would stay empty for a minute.
-	updateChannelEPGs()
+	refreshEPG()
 
 	// Poll timeshift positions once a second; refresh the track list a
 	// few times after each tune (the session reports tracks async) and
@@ -972,10 +1015,7 @@ func (bs *BackendSystem) tvPlayPage(propRoot *propcore.Prop, spec string) error 
 				}
 				if atomic.AddInt32(&epgTicks, 1) >= 60 {
 					atomic.StoreInt32(&epgTicks, 0)
-					if cur >= 0 {
-						updateEPG(chans[cur])
-					}
-					updateChannelEPGs()
+					refreshEPG()
 				}
 			}
 		}

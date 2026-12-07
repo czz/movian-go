@@ -23,6 +23,8 @@ public class Tv {
 
     private static Context ctx;
     private static GLWActivity act;
+    private static int programsAllLast = -1;
+    private static int programsAllScanned = -1;
 
     public static void init(Context c) {
         ctx = c.getApplicationContext();
@@ -159,12 +161,7 @@ public class Tv {
         }
     }
 
-    // programs — now/next EPG rows for a channel as JSON
-    // [{id,title,desc,start,end}] (start/end = unix ms). Same
-    // permission wall as listChannels: readable only when Movian can
-    // see the channel (own input, or privileged build) — returns []
-    // elsewhere, callers fall back to XMLTV.
-    public static String programs(long channelId) {
+    public static String programsAll() {
         JSONArray arr = new JSONArray();
         if (ctx == null)
             return arr.toString();
@@ -183,23 +180,34 @@ public class Tv {
                 null, null,
                 TvContract.Programs.COLUMN_START_TIME_UTC_MILLIS);
             long now = System.currentTimeMillis();
+            long horizon = now + 24L * 60 * 60 * 1000;
+            int scanned = 0;
             while (c != null && c.moveToNext()) {
-                if (c.getLong(1) != channelId)
+                scanned++;
+                long start = c.getLong(4);
+                long stop = c.getLong(5);
+                if (stop <= now || start > horizon)
                     continue;
-                if (c.getLong(5) <= now)
-                    continue; // fully past
                 JSONObject o = new JSONObject();
                 o.put("id", c.getLong(0));
+                o.put("channelId", c.getLong(1));
                 String t = c.getString(2);
                 o.put("title", t != null ? t : "");
                 String d = c.getString(3);
                 o.put("desc", d != null ? d : "");
-                o.put("start", c.getLong(4));
-                o.put("stop", c.getLong(5));
+                o.put("start", start);
+                o.put("stop", stop);
                 arr.put(o);
             }
+            if (arr.length() != programsAllLast ||
+                scanned != programsAllScanned) {
+                Log.d("Movian", "Tv.programsAll: " + arr.length() +
+                      "/" + scanned + " rows in window");
+                programsAllLast = arr.length();
+                programsAllScanned = scanned;
+            }
         } catch (Exception e) {
-            Log.e("Movian", "Tv.programs failed", e);
+            Log.e("Movian", "Tv.programsAll failed", e);
         } finally {
             if (c != null)
                 c.close();

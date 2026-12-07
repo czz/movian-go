@@ -273,15 +273,6 @@ ml_jni_call_static_int0(JNIEnv *env, jclass cls, jmethodID mid)
   return r;
 }
 
-static jobject
-ml_jni_call_static_obj_long(JNIEnv *env, jclass cls, jmethodID mid,
-                            jlong a0)
-{
-  jobject r = (*env)->CallStaticObjectMethod(env, cls, mid, a0);
-  ml_jni_exc_report(env);
-  return r;
-}
-
 static void
 ml_jni_call_static_void_str_long(JNIEnv *env, jclass cls, jmethodID mid,
                                  jstring s, jlong v)
@@ -1062,39 +1053,10 @@ func AndroidTvTracks() string {
 	return tvCallStaticString("tracks")
 }
 
-// AndroidTvPrograms — Tv.programs(channelId): JSON now/next EPG rows
-// (empty when the provider data isn't readable for this channel).
-func AndroidTvPrograms(channelID int64) string {
-	runtime.LockOSThread()
-	defer runtime.UnlockOSThread()
-	env := JNIEnv()
-	if env == nil {
-		return ""
-	}
-	cls := tvClass(env)
-	if unsafe.Pointer(cls) == nil {
-		return ""
-	}
-	name := C.CString("programs")
-	sig := C.CString("(J)Ljava/lang/String;")
-	defer C.free(unsafe.Pointer(name))
-	defer C.free(unsafe.Pointer(sig))
-	mid := C.ml_jni_get_static_method(env, cls, name, sig)
-	if mid == nil {
-		return ""
-	}
-	obj := C.ml_jni_call_static_obj_long(env, cls, mid, C.jlong(channelID))
-	if unsafe.Pointer(obj) == nil {
-		return ""
-	}
-	defer C.ml_jni_del_local_ref(env, obj)
-	s := C.jstring(obj)
-	chars := C.ml_jni_get_string_chars(env, s)
-	if chars == nil {
-		return ""
-	}
-	defer C.ml_jni_release_string_chars(env, s, chars)
-	return C.GoString(chars)
+// AndroidTvProgramsAll — Tv.programsAll(): JSON rows for every
+// readable TvProvider programme in the next 24 hours.
+func AndroidTvProgramsAll() string {
+	return tvCallStaticString("programsAll")
 }
 
 // AndroidTvEpgURL — Tv.epgUrl(): XMLTV feed URL from the discovered

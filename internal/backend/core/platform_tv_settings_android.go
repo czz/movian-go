@@ -192,6 +192,37 @@ func (bs *BackendSystem) tvSettingsInit() {
 		}, nil,
 	)
 
+	// EPG source — a direct XMLTV URL the user can type/paste. Native
+	// TvContract.Programs rows win per channel when readable; this
+	// feed remains the fallback for channels without native rows and
+	// for firmware that does not expose searchable provider data. The
+	// kvstore key is the one tvEPGURL reads; editing also rewrites
+	// tvGuideURL (it shadows the kvstore once primed) and drops the
+	// cached guide so the next page open re-fetches from the new source.
+	// Initial value via tvEPGURL (not the bare kvstore key): it
+	// resolves the sidecar fallback AND primes the kvstore with it,
+	// so the field always shows the effective source — otherwise a
+	// URL primed lazily at page open would leave the row looking
+	// empty until the next reinstall/scan wiped state again.
+	sm.SettingCreate(settingscore.SettingString, dir,
+		settingscore.SettingsInitialUpdate,
+		settingscore.SettingTagTitle, sm.P("EPG URL (XMLTV)"),
+		settingscore.SettingTagValue, bs.tvEPGURL(),
+		settingscore.SettingTagCallback,
+		func(opaque any, value any) {
+			s, ok := value.(string)
+			if !ok {
+				return
+			}
+			s = strings.TrimSpace(s)
+			bs.tvKvSet("epgUrl", s)
+			tvGuideMu.Lock()
+			tvGuideURL = s
+			tvGuide = nil
+			tvGuideMu.Unlock()
+		}, nil,
+	)
+
 	// Single action row — title plus the current file as its
 	// description. Built by hand (like the tvchannels page items) so
 	// the subtitle can be bound live to fileProp.
