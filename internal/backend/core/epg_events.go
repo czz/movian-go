@@ -7,6 +7,8 @@ package core
 
 import (
 	"fmt"
+	"sort"
+	"strings"
 	"time"
 
 	"github.com/czz/movian-go/internal/dvb"
@@ -57,6 +59,74 @@ func tvSetEvents(pm *propcore.PropManager, list, curP, nextP *propcore.Prop,
 			nextDone = true
 		}
 	}
+}
+
+// chanEvProps — the metadata.events triple on each channel node.
+// sig fingerprints the last written state so periodic refills skip
+// unchanged channels (guarded by the owning page's fill mutex).
+type chanEvProps struct {
+	list, cur, next *propcore.Prop
+	sig             string
+}
+
+// epgEventsSig — fingerprint of everything tvSetEvents would write
+// for one channel: the event rows plus where the current/next markers
+// would land for `now`. Minute-periodic refills compare it against the
+// last written state so unchanged schedules cost no prop churn (the
+// rebuild destroys and recreates every node — visible flicker and a
+// courier storm on a 100-channel lineup).
+func epgEventsSig(evs []epg.Event, now time.Time) string {
+	u := now.Unix()
+	var b strings.Builder
+	curDone, nextDone := false, false
+	for i := range evs {
+		e := &evs[i]
+		fmt.Fprintf(&b, "%d|%d|%s|%s|", e.Start, e.Stop, e.Title, e.Desc)
+		isCur := e.Start <= u && e.Stop > u
+		if isCur && !curDone {
+			b.WriteByte('C')
+			curDone = true
+		}
+		if !isCur && !nextDone && e.Start > u {
+			b.WriteByte('N')
+			nextDone = true
+		}
+		b.WriteByte(';')
+	}
+	return b.String()
+}
+
+// tvMergeEvents — merge a channel's native (EIT/provider) schedule
+// with its XMLTV one: native rows win wherever they exist, XMLTV rows
+// fill only the uncovered gaps. A native EPG often carries just the
+// present/following pair the scanner has seen so far, so without the
+// merge the rest of the day stays blank even when the XMLTV feed
+// knows it. Overlap means the XMLTV row is dropped entirely — no
+// time-clipping, partial rows would render nonsensical descriptions.
+// Inputs must each be sorted by start; the result is sorted too.
+func tvMergeEvents(native, xml []epg.Event) []epg.Event {
+	if len(native) == 0 {
+		return xml
+	}
+	if len(xml) == 0 {
+		return native
+	}
+	out := make([]epg.Event, len(native), len(native)+len(xml))
+	copy(out, native)
+	for _, x := range xml {
+		overlap := false
+		for _, n := range native {
+			if x.Start < n.Stop && x.Stop > n.Start {
+				overlap = true
+				break
+			}
+		}
+		if !overlap {
+			out = append(out, x)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Start < out[j].Start })
+	return out
 }
 
 // eitToEPG adapts broadcast EIT events to the epg.Event shape used by

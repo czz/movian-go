@@ -45,6 +45,7 @@ session.
 | OK / Enter | Channel list → tune preview; on an EPG row → tune that channel; in the list on a channel → full screen |
 | Back | OSD closes first; next Back leaves the page (session released on exit) |
 | PageUp / PageDown | Channel up/down during playback |
+| 0–9 | Numeric zap during playback: type the logical channel number (shown top-centre); ~2 s after the last digit the matching channel is tuned. No match simply clears the input. Digits typed into a text field still go to the field |
 
 ## Channel discovery (Android)
 
@@ -195,8 +196,12 @@ On Android TV the vendor's input service can parse guide data (EIT)
 from the broadcast stream and write it into `TvContract.Programs`.
 Movian queries the readable provider rows in one pass, groups them by
 `channelId`, and uses them in both the channel-list EPG panel and the
-full-screen sidebar. Native provider rows win per channel; XMLTV is
-used only for channels with no valid native rows.
+full-screen sidebar. Native provider rows win wherever they exist;
+XMLTV fills the rest of the day the native rows do not cover — a
+vendor scanner that only writes the present/following pair no longer
+leaves the rest of the schedule blank. Overlapping rows are dropped
+in favour of the native ones, and channels with no native rows at
+all are served entirely by XMLTV.
 
 Provider access is still firmware-dependent: rows written by another
 package are visible only when they are marked `searchable` and Movian
@@ -227,9 +232,17 @@ The feed URL itself resolves in this order:
 2. The sidecar `tv_channels.json`'s `epgUrl` key — a fallback
    default only; a user-entered value always wins.
 
-The XMLTV guide is fetched once per run and shared by both TV pages;
-each channel's panel shows the programme currently on air first, then
-the following ~24 h. XMLTV matching is by channel name and tolerant
+The XMLTV guide is shared by both TV pages and re-downloaded every
+three hours (the upstream feed is regenerated with schedule
+corrections during the day); each channel's panel shows the programme
+currently on air first, then the following ~24 h. Neither source is a
+one-shot snapshot: the channel list re-reads the merged schedule
+every minute while open and every time you navigate back to it
+(rewriting only channels whose rendered state actually changed), so
+now/next roll over on their own and native rows the vendor scanner
+writes late are picked up without reopening Live TV. The same
+live re-read applies to the Linux/DVB channel list. XMLTV matching
+is by channel name and tolerant
 of the usual variations ("Rai 1 HD" matches the feed's "Rai1"; HD/SD/
 4K quality suffixes and punctuation are stripped) — but a feed whose
 names share nothing with the tuned channel names simply won't match.

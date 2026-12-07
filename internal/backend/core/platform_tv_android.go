@@ -195,8 +195,19 @@ var (
 	tvTunedKey      string
 	tvGuideMu       sync.Mutex
 	tvGuide         *epg.Guide
+	tvGuideAt       time.Time // last successful fetch
+	tvGuideTryAt    time.Time // last attempt (rate-limits retries)
 	tvGuideFetching atomic.Bool
 	tvGuideURL      string
+)
+
+// tvGuideMaxAge — the upstream XMLTV feed is regenerated with
+// schedule corrections during the day; refetch instead of serving
+// the same document for the whole process lifetime.
+// tvGuideRetryAfter — floor between attempts when fetches fail.
+const (
+	tvGuideMaxAge     = 3 * time.Hour
+	tvGuideRetryAfter = 5 * time.Minute
 )
 
 // Keep in sync with glwskins/flat/pages/tvchannels.view: the left
@@ -235,42 +246,52 @@ func (bs *BackendSystem) tvEPGURL() string {
 	return u
 }
 
-// tvGuideGet — returns the cached guide or kicks off the fetch once.
+// tvGuideGet — returns the cached guide (possibly stale) and kicks
+// off a background fetch when there is none, when it is older than
+// tvGuideMaxAge, or after tvGuideRetryAfter since a failed attempt.
 // onLoaded (may be nil) runs when the async fetch lands.
 func (bs *BackendSystem) tvGuideGet(chans []tvChannel,
 	onLoaded func(*epg.Guide)) *epg.Guide {
+	now := time.Now()
+	url := bs.tvEPGURL()
 	tvGuideMu.Lock()
 	g := tvGuide
-	tvGuideMu.Unlock()
-	if g != nil || bs.tvEPGURL() == "" ||
-		!tvGuideFetching.CompareAndSwap(false, true) {
+	expired := g == nil || now.Sub(tvGuideAt) >= tvGuideMaxAge
+	attempted := now.Sub(tvGuideTryAt) < tvGuideRetryAfter
+	if expired && !attempted && url != "" &&
+		tvGuideFetching.CompareAndSwap(false, true) {
+		tvGuideTryAt = now
+		tvGuideMu.Unlock()
+		go func() {
+			defer tvGuideFetching.Store(false)
+			names := make([]string, len(chans))
+			for i := range chans {
+				names[i] = chans[i].Name
+			}
+			ctx, cancel := context.WithTimeout(context.Background(),
+				60*time.Second)
+			defer cancel()
+			fresh, err := epg.FetchXMLTV(ctx, bs.tvEPGURL(),
+				epg.KeepForNames(names))
+			if err != nil {
+				bs.traceSystem.Trace(trace.TRACE_ERROR, "TV",
+					"epg fetch %s: %v", tvGuideURL, err)
+				return
+			}
+			tvGuideMu.Lock()
+			tvGuide = fresh
+			tvGuideAt = time.Now()
+			tvGuideMu.Unlock()
+			bs.traceSystem.Trace(trace.TRACE_DEBUG, "TV",
+				"epg guide loaded: %s", tvGuideURL)
+			if onLoaded != nil {
+				onLoaded(fresh)
+			}
+		}()
 		return g
 	}
-	go func() {
-		defer tvGuideFetching.Store(false)
-		names := make([]string, len(chans))
-		for i := range chans {
-			names[i] = chans[i].Name
-		}
-		ctx, cancel := context.WithTimeout(context.Background(),
-			60*time.Second)
-		defer cancel()
-		g, err := epg.FetchXMLTV(ctx, bs.tvEPGURL(), epg.KeepForNames(names))
-		if err != nil {
-			bs.traceSystem.Trace(trace.TRACE_ERROR, "TV",
-				"epg fetch %s: %v", tvGuideURL, err)
-			return
-		}
-		tvGuideMu.Lock()
-		tvGuide = g
-		tvGuideMu.Unlock()
-		bs.traceSystem.Trace(trace.TRACE_DEBUG, "TV",
-			"epg guide loaded: %s", tvGuideURL)
-		if onLoaded != nil {
-			onLoaded(g)
-		}
-	}()
-	return nil
+	tvGuideMu.Unlock()
+	return g
 }
 
 type tvProgramRow struct {
@@ -330,6 +351,8 @@ func tvNativeEventsFor(native map[int64][]epg.Event, ch tvChannel,
 // tvFillChannelEvents — fill each channel's metadata.events triple
 // (list/current/next) from the native provider schedule when readable,
 // falling back per channel to the XMLTV guide for [now, now+24h].
+// Channels whose rendered state is unchanged since the previous fill
+// are skipped, so refills can run freely without disturbing the UI.
 func tvFillChannelEvents(pm *propcore.PropManager, ev []chanEvProps,
 	chans []tvChannel, native map[int64][]epg.Event, g *epg.Guide) {
 	now := time.Now()
@@ -339,9 +362,15 @@ func tvFillChannelEvents(pm *propcore.PropManager, ev []chanEvProps,
 			continue
 		}
 		evs := tvNativeEventsFor(native, chans[i], now, end)
-		if len(evs) == 0 && g != nil {
-			evs = g.EventsFor(chans[i].Name, now, end)
+		if g != nil {
+			evs = tvMergeEvents(evs, g.EventsFor(chans[i].Name,
+				now, end))
 		}
+		sig := epgEventsSig(evs, now)
+		if sig == ev[i].sig {
+			continue
+		}
+		ev[i].sig = sig
 		tvSetEvents(pm, ev[i].list, ev[i].cur, ev[i].next, evs, now)
 	}
 }
@@ -469,9 +498,48 @@ func (bs *BackendSystem) tvChannelsPage(propRoot *propcore.Prop) error {
 		tvFillChannelEvents(pm, chEv, chans,
 			bs.tvLoadNativeEPG(), g)
 	}
-	fillEvents(bs.tvGuideGet(chans, func(g *epg.Guide) {
+	// The event props are a live view, not a one-shot snapshot:
+	// programs roll over with time and the vendor EPG scanner fills
+	// the provider progressively after boot/zaps, so the schedule is
+	// re-read every minute while the page is active and every time
+	// the user navigates back to it.
+	// refill can fire from the poll goroutine, the reselect handler
+	// and the XMLTV fetch callback — serialize so fills never
+	// interleave (the per-channel skip signatures are not atomic).
+	// tvGuideGet never invokes onLoaded synchronously, so taking the
+	// mutex around it cannot self-deadlock.
+	var fillMu sync.Mutex
+	onGuide := func(g *epg.Guide) {
+		fillMu.Lock()
+		defer fillMu.Unlock()
 		fillEvents(g)
-	}))
+	}
+	refill := func() {
+		fillMu.Lock()
+		defer fillMu.Unlock()
+		fillEvents(bs.tvGuideGet(chans, onGuide))
+	}
+	refill()
+
+	var active atomic.Bool
+	active.Store(true)
+	done := make(chan struct{})
+	// Refill unconditionally: gating on the nav selection events is
+	// unsound — opening the main menu deselects the page but closing
+	// it does not necessarily reselect it, which stuck the gate shut
+	// and froze the in-page schedule for good. The fill is nearly
+	// free when nothing changed (per-channel signatures skip the
+	// rewrite), so there is nothing worth gating.
+	go func() {
+		for {
+			select {
+			case <-done:
+				return
+			case <-time.After(60 * time.Second):
+				refill()
+			}
+		}
+	}()
 
 	pip := func() {
 		l, t, r, b := tvPiPRect(pm)
@@ -500,7 +568,6 @@ func (bs *BackendSystem) tvChannelsPage(propRoot *propcore.Prop) error {
 		bs.tvTuneChannel(chans[i])
 	}, nil, propcore.SubNoInitialUpdate)
 
-	active := true
 	var selSub *propcore.Subscription
 	if parent := propRoot.GetParent(); parent != nil {
 		selSub = parent.Subscribe(func(o any,
@@ -510,13 +577,14 @@ func (bs *BackendSystem) tvChannelsPage(propRoot *propcore.Prop) error {
 			}
 			sel, _ := args[0].(*propcore.Prop)
 			if sel == propRoot {
-				active = true
+				active.Store(true)
 				pip()
+				refill()
 				if !arch.AndroidTvIsTuned() && preview >= 0 {
 					bs.tvTuneChannel(chans[preview])
 				}
 			} else {
-				active = false
+				active.Store(false)
 				// tvplay keeps the session for the fullscreen
 				// hand-off; any other destination stops it.
 				if tvPageModelType(pm, sel) != "tvplay" {
@@ -528,22 +596,16 @@ func (bs *BackendSystem) tvChannelsPage(propRoot *propcore.Prop) error {
 
 	propRoot.Subscribe(func(o any, et propcore.EventType, args ...any) {
 		if et == propcore.EventDestroyed {
+			close(done)
 			if selSub != nil {
 				selSub.Unsubscribe()
 			}
-			if active {
+			if active.Load() {
 				bs.tvRelease()
 			}
 		}
 	}, nil, propcore.SubNoInitialUpdate|propcore.SubFlagTrackDestroy)
 	return nil
-}
-
-// chanEvProps — the metadata.events triple on each channel node;
-// the play page fills these so the EPG panel can follow the list
-// focus without a round-trip.
-type chanEvProps struct {
-	list, cur, next *propcore.Prop
 }
 
 // tvChannelNodes — one browsable item per channel, shared by the
@@ -643,17 +705,18 @@ func (bs *BackendSystem) tvPlayPage(propRoot *propcore.Prop, spec string) error 
 
 	// Channel title + current index for the OSD header and zapping.
 	chans := bs.tvLoadChannels()
-	cur := -1
+	var cur atomic.Int32
+	cur.Store(-1)
 	for i, ch := range chans {
 		if (chanID != 0 && ch.ID == chanID) ||
 			(rawURI != "" && ch.URI == rawURI) {
-			cur = i
+			cur.Store(int32(i))
 			break
 		}
 	}
 	title := ""
-	if cur >= 0 {
-		title = chans[cur].Name
+	if c := int(cur.Load()); c >= 0 {
+		title = chans[c].Name
 	}
 
 	model := pm.CreateEx(propRoot, "model", nil, false, false)
@@ -685,7 +748,9 @@ func (bs *BackendSystem) tvPlayPage(propRoot *propcore.Prop, spec string) error 
 	tsTextProp := pm.CreateEx(model, "tsText", nil, false, false)
 	pm.SetStringEx(tsTextProp, nil, "LIVE", propcore.StringUTF8)
 	curIdxProp := pm.CreateEx(model, "curIdx", nil, false, false)
-	pm.SetIntEx(curIdxProp, nil, cur)
+	pm.SetIntEx(curIdxProp, nil, int(cur.Load()))
+	zapInputProp := pm.CreateEx(model, "zapInput", nil, false, false)
+	pm.SetStringEx(zapInputProp, nil, "", propcore.StringUTF8)
 	audioTracksProp := pm.CreateEx(model, "audioTracks", nil, false, false)
 	subTracksProp := pm.CreateEx(model, "subTracks", nil, false, false)
 
@@ -779,13 +844,13 @@ func (bs *BackendSystem) tvPlayPage(propRoot *propcore.Prop, spec string) error 
 		Name: title}
 	tvTunedKey = "" // force the tune — key dedup is for zaps
 	bs.tvTuneChannel(tvCh)
-	if miURL != nil && cur >= 0 {
-		miSetChannel(chans[cur])
+	if c := int(cur.Load()); miURL != nil && c >= 0 {
+		miSetChannel(chans[c])
 	}
 
 	// ---- timeshift + tracks ----
 	var (
-		paused         bool
+		paused         atomic.Bool
 		tsStart, tsCur int64 // wall-clock ms
 		tsPosMs        int64 // atomic: last polled position in buffer
 		tracks         []tvTrack
@@ -940,26 +1005,118 @@ func (bs *BackendSystem) tvPlayPage(propRoot *propcore.Prop, spec string) error 
 	var updateEPG func(ch tvChannel, native map[int64][]epg.Event)
 	var updateChannelEPGs func(native map[int64][]epg.Event)
 	var refreshEPG func()
+
+	// Numeric zap: digit keypresses (Unicode events relayed by the
+	// tvplay page when no text widget consumes them) accumulate in
+	// zapInput; after a short pause the buffer is matched against the
+	// logical channel numbers and the channel is tuned. A matchless or
+	// abandoned input just fades out. zapSeq invalidates pending timer
+	// callbacks whenever the buffer changes or is cleared.
+	const numericZapTimeout = 1800 * time.Millisecond
+	const numericZapMaxDigits = 4
+	var zapMu sync.Mutex
+	var zapInput string
+	var zapSeq uint64
+	var zapTimer *time.Timer
+
+	zapClearLocked := func() {
+		zapInput = ""
+		zapSeq++
+		if zapTimer != nil {
+			zapTimer.Stop()
+			zapTimer = nil
+		}
+	}
+	zapCancel := func() {
+		zapMu.Lock()
+		had := zapInput != ""
+		zapClearLocked()
+		zapMu.Unlock()
+		if had {
+			pm.SetStringEx(zapInputProp, nil, "", propcore.StringUTF8)
+		}
+	}
+
+	// zapLookup — channel list index whose logical Number matches the
+	// typed input. Numeric comparison tolerates leading zeros ("0501"
+	// == "501"); non-numeric Numbers compare as plain strings.
+	zapLookup := func(input string) int {
+		iv, ierr := strconv.Atoi(input)
+		for i, ch := range chans {
+			num := strings.TrimSpace(ch.Number)
+			if num == "" {
+				num = strconv.Itoa(i + 1)
+			}
+			if num == input {
+				return i
+			}
+			if ierr == nil {
+				if nv, err := strconv.Atoi(num); err == nil && nv == iv {
+					return i
+				}
+			}
+		}
+		return -1
+	}
+
 	tuneIdx := func(i int) {
 		if i < 0 || i >= len(chans) {
 			return
 		}
-		cur = i
-		ch := chans[cur]
+		zapCancel()
+		cur.Store(int32(i))
+		ch := chans[i]
 		bs.traceSystem.Trace(trace.TRACE_DEBUG, "TV",
 			"zap -> %s (%s)", ch.Name, ch.URI)
 		bs.tvTuneChannel(ch)
 		pm.SetStringEx(titleProp, nil, ch.Name, propcore.StringUTF8)
-		pm.SetIntEx(curIdxProp, nil, cur)
+		pm.SetIntEx(curIdxProp, nil, i)
 		if miURL != nil {
 			miSetChannel(ch)
 		}
 		// Tracks change with the service — re-arm the refresh window;
 		// the session reports them asynchronously.
 		atomic.StoreInt32(&trackTicks, 0)
-		paused = false
+		paused.Store(false)
 		pm.SetIntEx(pausedProp, nil, 0)
 		updateEPG(ch, bs.tvLoadNativeEPG())
+	}
+
+	zapCommit := func(seq uint64) {
+		zapMu.Lock()
+		if seq != zapSeq || zapInput == "" {
+			zapMu.Unlock()
+			return
+		}
+		input := zapInput
+		zapMu.Unlock()
+		if idx := zapLookup(input); idx >= 0 {
+			tuneIdx(idx)
+		} else {
+			bs.traceSystem.Trace(trace.TRACE_DEBUG, "TV",
+				"numeric zap: no channel numbered %q", input)
+			zapCancel()
+		}
+	}
+
+	zapDigit := func(d int) {
+		zapMu.Lock()
+		if len(zapInput) >= numericZapMaxDigits {
+			zapMu.Unlock()
+			return
+		}
+		zapInput += string(rune('0' + d))
+		zapSeq++
+		seq := zapSeq
+		input := zapInput
+		if zapTimer != nil {
+			zapTimer.Stop()
+		}
+		zapTimer = time.AfterFunc(numericZapTimeout, func() {
+			zapCommit(seq)
+		})
+		zapMu.Unlock()
+		pm.SetStringEx(zapInputProp, nil, input, propcore.StringUTF8)
 	}
 
 	// EPG: TvContract.Programs when the provider is readable, else the
@@ -969,10 +1126,8 @@ func (bs *BackendSystem) tvPlayPage(propRoot *propcore.Prop, spec string) error 
 		now := time.Now()
 		end := now.Add(24 * time.Hour)
 		evs := tvNativeEventsFor(native, ch, now, end)
-		if len(evs) == 0 {
-			if g := bs.tvGuideGet(chans, onGuide); g != nil {
-				evs = g.EventsFor(ch.Name, now, end)
-			}
+		if g := bs.tvGuideGet(chans, onGuide); g != nil {
+			evs = tvMergeEvents(evs, g.EventsFor(ch.Name, now, end))
 		}
 		tvSetEvents(pm, eventsList, eventsCur, eventsNext, evs, now)
 	}
@@ -982,10 +1137,16 @@ func (bs *BackendSystem) tvPlayPage(propRoot *propcore.Prop, spec string) error 
 		tvFillChannelEvents(pm, chEv, chans, native,
 			bs.tvGuideGet(chans, onGuide))
 	}
+	// refreshEPG fires from the poll goroutine and the XMLTV fetch
+	// callback — serialize: tvFillChannelEvents keeps per-channel
+	// skip-signatures that must not be read/written concurrently.
+	var epgMu sync.Mutex
 	refreshEPG = func() {
+		epgMu.Lock()
+		defer epgMu.Unlock()
 		native := bs.tvLoadNativeEPG()
-		if cur >= 0 {
-			updateEPG(chans[cur], native)
+		if c := int(cur.Load()); c >= 0 {
+			updateEPG(chans[c], native)
 		}
 		updateChannelEPGs(native)
 	}
@@ -1056,20 +1217,21 @@ func (bs *BackendSystem) tvPlayPage(propRoot *propcore.Prop, spec string) error 
 		switch {
 		case e.IsAction(event.ACTION_NEXT_CHANNEL):
 			if len(chans) > 0 {
-				tuneIdx((cur + 1) % len(chans))
+				tuneIdx((int(cur.Load()) + 1) % len(chans))
 			}
 		case e.IsAction(event.ACTION_PREV_CHANNEL):
 			if len(chans) > 0 {
-				tuneIdx((cur - 1 + len(chans)) % len(chans))
+				tuneIdx((int(cur.Load()) - 1 + len(chans)) % len(chans))
 			}
 		case e.IsAction(event.ACTION_PLAYPAUSE):
-			paused = !paused
+			p := !paused.Load()
+			paused.Store(p)
 			v := 0
-			if paused {
+			if p {
 				v = 1
 			}
 			pm.SetIntEx(pausedProp, nil, v)
-			arch.AndroidTvPause(paused)
+			arch.AndroidTvPause(p)
 		case e.IsAction(event.ACTION_SEEK_BACKWARD):
 			tsPoll()
 			start, cur := atomic.LoadInt64(&tsStart),
@@ -1102,6 +1264,13 @@ func (bs *BackendSystem) tvPlayPage(propRoot *propcore.Prop, spec string) error 
 					}
 				}
 			}
+		case e.Type == event.EVENT_UNICODE:
+			// Digit keypress relayed by the tvplay page (only when no
+			// focused text widget consumed it): numeric zap input.
+			if ei, ok := e.Concrete().(*event.EventInt); ok &&
+				ei.Val >= '0' && ei.Val <= '9' {
+				zapDigit(ei.Val - '0')
+			}
 		}
 	}, nil, propcore.SubNoInitialUpdate)
 
@@ -1122,9 +1291,9 @@ func (bs *BackendSystem) tvPlayPage(propRoot *propcore.Prop, spec string) error 
 			sel, _ := args[0].(*propcore.Prop)
 			if sel == propRoot {
 				arch.AndroidTvSetVideoRect(0, 0, 0, 0)
-				if stopped && cur >= 0 {
+				if c := int(cur.Load()); stopped && c >= 0 {
 					stopped = false
-					tuneIdx(cur)
+					tuneIdx(c)
 				}
 			} else if tvPageModelType(pm, sel) == "tvchannels" {
 				// Back to the channel list: it takes over the
@@ -1142,6 +1311,9 @@ func (bs *BackendSystem) tvPlayPage(propRoot *propcore.Prop, spec string) error 
 	propRoot.Subscribe(func(o any, et propcore.EventType, args ...any) {
 		if et == propcore.EventDestroyed {
 			close(done)
+			zapMu.Lock()
+			zapClearLocked()
+			zapMu.Unlock()
 			if selSub != nil {
 				selSub.Unsubscribe()
 			}

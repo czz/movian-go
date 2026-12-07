@@ -621,6 +621,10 @@ const (
 	akeycodeButtonMode       = 110
 	akeycodeChannelUp        = 166
 	akeycodeChannelDown      = 167
+	akeycode0                = 7
+	akeycode9                = 16
+	akeycodeNumpad0          = 144
+	akeycodeNumpad9          = 153
 	endOfAKEYCODE            = akeycodeChannelDown + 1
 )
 
@@ -664,6 +668,18 @@ func GlwKeyDown(id, keycode, unicode int32, shift bool) bool {
 	// along with AKEYCODE_ENTER usually passed Line Feed char - 10
 	if keycode == akeycodeEnter {
 		unicode = 0
+	}
+
+	// Some remotes deliver digit keycodes with no Unicode char;
+	// synthesize it so the keys behave like typed digits everywhere
+	// (text input, and numeric zap in Live TV).
+	if unicode == 0 {
+		switch {
+		case keycode >= akeycode0 && keycode <= akeycode9:
+			unicode = '0' + keycode - akeycode0
+		case keycode >= akeycodeNumpad0 && keycode <= akeycodeNumpad9:
+			unicode = '0' + keycode - akeycodeNumpad0
+		}
 	}
 
 	if unicode != 0 {

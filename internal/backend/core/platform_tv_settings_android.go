@@ -18,6 +18,7 @@ package core
 import (
 	"encoding/json"
 	"strings"
+	"time"
 
 	"github.com/czz/movian-go/internal/arch"
 	"github.com/czz/movian-go/internal/db/kvstore"
@@ -219,6 +220,8 @@ func (bs *BackendSystem) tvSettingsInit() {
 			tvGuideMu.Lock()
 			tvGuideURL = s
 			tvGuide = nil
+			tvGuideAt = time.Time{}
+			tvGuideTryAt = time.Time{}
 			tvGuideMu.Unlock()
 		}, nil,
 	)

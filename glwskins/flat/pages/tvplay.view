@@ -81,6 +81,20 @@ onEvent("Channel-", deliverEvent($self.model.eventSink, "Channel-"),
         !$clone.osdpage);
 onEvent("PlayPause", deliverEvent($self.model.eventSink, "PlayPause"));
 
+// Numeric zap: digits not consumed by a focused text widget are
+// relayed as Unicode events; the backend accumulates them and tunes
+// the matching logical channel number after a short timeout.
+onEvent("0", deliverEvent($self.model.eventSink));
+onEvent("1", deliverEvent($self.model.eventSink));
+onEvent("2", deliverEvent($self.model.eventSink));
+onEvent("3", deliverEvent($self.model.eventSink));
+onEvent("4", deliverEvent($self.model.eventSink));
+onEvent("5", deliverEvent($self.model.eventSink));
+onEvent("6", deliverEvent($self.model.eventSink));
+onEvent("7", deliverEvent($self.model.eventSink));
+onEvent("8", deliverEvent($self.model.eventSink));
+onEvent("9", deliverEvent($self.model.eventSink));
+
 
 widget(container_z, {
   clickable: true;
@@ -693,6 +707,29 @@ widget(container_z, {
       BackButton($clone.showPlaydeck, {
         $self.close = 1;
       });
+    });
+
+    // Numeric zap readout — digits typed so far, centered under the
+    // top bar; visible only while the backend buffer is non-empty.
+    widget(container_x, {
+      hidden: iir($self.model.zapInput != "", 4) < 0.01;
+      alpha: iir($self.model.zapInput != "", 4);
+      space(1);
+      widget(container_z, {
+        width: 8em;
+        widget(quad, {
+          color: 0;
+          alpha: 0.6;
+        });
+        widget(label, {
+          caption: $self.model.zapInput;
+          size: 2em;
+          align: center;
+          padding: [0.4em, 0.4em];
+          shadow: true;
+        });
+      });
+      space(1);
     });
   });
 });

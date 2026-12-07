@@ -414,6 +414,17 @@ func glwEventMapIntercept(w *Glw, e *eventpkg.Event, early int8) int {
 			ep := (*eventpkg.EventPayload)(unsafe.Pointer(e))
 			str = ep.Payload
 
+		case eventpkg.EVENT_UNICODE:
+			// Printable characters can be matched by their literal UTF-8
+			// form. Focused text widgets still get the first chance to
+			// consume the event during descent; this only makes otherwise
+			// unconsumed characters visible to onEvent handlers.
+			ei := (*eventpkg.EventInt)(unsafe.Pointer(e))
+			if ei.Val < 32 || ei.Val == 127 {
+				continue
+			}
+			str = string(rune(ei.Val))
+
 		case eventpkg.EVENT_PROP_ACTION:
 			// C: event_prop_action_t *epa = (event_prop_action_t *)e
 			epa := (*eventpkg.EventPropAction)(unsafe.Pointer(e))

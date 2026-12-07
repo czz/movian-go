@@ -120,7 +120,8 @@ func (bs *BackendSystem) dvbChannelsPage(propRoot *propcore.Prop) error {
 		return la > 0
 	})
 
-	now := time.Now()
+	var tuned []*dvb.Channel
+	evProps := make([]chanEvProps, 0, len(channels))
 	for _, ch := range channels {
 		if ch.VideoPID == 0 {
 			continue // skip data/radio-only services
@@ -145,20 +146,56 @@ func (bs *BackendSystem) dvbChannelsPage(propRoot *propcore.Prop) error {
 		pm.SetStringEx(pm.CreateEx(item, "url", nil, false, false),
 			nil, url, propcore.StringUTF8)
 
-		// Events collected from EIT while tuned (this mux plus any
-		// other-TS tables broadcasters send). Empty before the
-		// first tune — the rows hide themselves.
 		ev := pm.CreateEx(m, "events", nil, false, false)
-		evList := pm.CreateEx(ev, "list", nil, false, false)
-		evCur := pm.CreateEx(ev, "current", nil, false, false)
-		evNext := pm.CreateEx(ev, "next", nil, false, false)
-		if evs := svc.eitEvents(ch, now.Add(-30*time.Minute).Unix(),
-			now.Add(24*time.Hour).Unix()); len(evs) > 0 {
-			tvSetEvents(pm, evList, evCur, evNext,
-				eitToEPG(evs), now)
-		}
+		var ep chanEvProps
+		ep.list = pm.CreateEx(ev, "list", nil, false, false)
+		ep.cur = pm.CreateEx(ev, "current", nil, false, false)
+		ep.next = pm.CreateEx(ev, "next", nil, false, false)
+		evProps = append(evProps, ep)
+		tuned = append(tuned, ch)
 		pm.SetParentEx(item, nodes, nil, "")
 	}
+
+	// Events collected from EIT while tuned (this mux plus any
+	// other-TS tables broadcasters send) grow over time, and the
+	// now/next markers roll over with the clock — so the rows are a
+	// live view, not a creation-time snapshot: re-read every minute
+	// while the page exists, rewriting only channels whose rendered
+	// state actually changed (signature skip — a full rebuild would
+	// churn every row node each pass).
+	fill := func() {
+		now := time.Now()
+		from := now.Add(-30 * time.Minute).Unix()
+		to := now.Add(24 * time.Hour).Unix()
+		for i, ch := range tuned {
+			ep := eitToEPG(svc.eitEvents(ch, from, to))
+			sig := epgEventsSig(ep, now)
+			if sig == evProps[i].sig {
+				continue
+			}
+			evProps[i].sig = sig
+			tvSetEvents(pm, evProps[i].list, evProps[i].cur,
+				evProps[i].next, ep, now)
+		}
+	}
+	fill()
+
+	done := make(chan struct{})
+	go func() {
+		for {
+			select {
+			case <-done:
+				return
+			case <-time.After(60 * time.Second):
+				fill()
+			}
+		}
+	}()
+	propRoot.Subscribe(func(o any, et propcore.EventType, args ...any) {
+		if et == propcore.EventDestroyed {
+			close(done)
+		}
+	}, nil, propcore.SubNoInitialUpdate|propcore.SubFlagTrackDestroy)
 	return nil
 }
 

@@ -199,12 +199,17 @@ public class GLWActivity extends Activity implements VideoRendererProvider {
             mTvView = new TvView(this) {
                 @Override
                 public boolean dispatchKeyEvent(KeyEvent event) {
-                    // CH+/CH- would be consumed by the vendor session
-                    // (it zaps on its own lineup, desyncing our OSD) —
-                    // route them to GLW so our zap order applies.
+                    // CH+/CH- and the numeric keys would be consumed by
+                    // the vendor session (it zaps on its own lineup,
+                    // desyncing our OSD) — route them to GLW so our
+                    // zap order applies.
                     int kc = event.getKeyCode();
                     if(kc == KeyEvent.KEYCODE_CHANNEL_UP
-                            || kc == KeyEvent.KEYCODE_CHANNEL_DOWN) {
+                            || kc == KeyEvent.KEYCODE_CHANNEL_DOWN
+                            || (kc >= KeyEvent.KEYCODE_0
+                                && kc <= KeyEvent.KEYCODE_9)
+                            || (kc >= KeyEvent.KEYCODE_NUMPAD_0
+                                && kc <= KeyEvent.KEYCODE_NUMPAD_9)) {
                         if(event.getAction() == KeyEvent.ACTION_DOWN) {
                             if(mGLWView != null)
                                 mGLWView.keyDown(kc, event);
