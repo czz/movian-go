@@ -1,0 +1,1020 @@
+#import "skin://theme.view"
+#import "skin://styles/style_list.view"
+
+// Live TV — unified grid guide (design ported from xctv).
+//
+// The video is NOT a widget: on Android the vendor TvView renders
+// behind the translucent GLW layer, always fullscreen. The
+// semi-transparent EPG grid sits on top of it: no PiP and no
+// separate channel-list page needed — the whole screen is already
+// live video.
+//
+// View-local state:
+//   $view.osd     — grid visible
+//   $view.info    — info card + player bar visible (auto-hide ~5s)
+//   $view.osdpage — 0 none, 2 audio, 3 subtitles, 5 system menu
+//
+// Backend contract (model.eventSink):
+//   "watch:N"     — tune channel N
+//   "Channel+/-"  — zap
+//   "PlayPause"   — timeshift pause
+//   "selaudio:ID" / "selsub:ID" — track selection from the menus
+//   "gridfwd" / "gridback" / "gridhome" — time-window scrolling
+//   unicode digits — numeric zap
+// The backend writes: model.zapurl (visibility token), zapidx/num/
+// title, zapnow*/zapnext*, numinput, gridslots, gridspan/nowoff,
+// nodes with per-channel metadata.gridcells, audioTracks/subTracks
+// for the menus, tsPos/tsBuf/tsText/paused for timeshift.
+
+delta($ui.fullwindow, isVisible());
+
+// Initial state bound to zapurl: nothing tuned -> grid open (there
+// is nothing to watch); tuned channel (startup resumes the last
+// watched one) -> watching with info card. The binding re-evaluates
+// on every zap: the grid closes itself and the card reappears —
+// exactly the expected behavior after a zap.
+$view.osd  = isVoid($self.model.zapurl);
+$view.info = !isVoid($self.model.zapurl);
+$view.osdpage = 0;   // 0 none · 2 audio · 3 subtitles · 5 system menu
+
+// ---- page keys ----
+
+// BACK layering: info card open -> closes the card; grid open ->
+// back to the video; clean video -> propagates to the navigator and
+// leaves Live TV. With nothing tuned the grid is the only possible
+// screen and BACK exits directly.
+onEvent(back, { $view.osdpage = 0; focus("pb-pause"); }, $view.osdpage);
+onEvent(back, { $view.info = 0; focus("zaproot"); }, !$view.osd && $view.info);
+onEvent(back, { $view.osd = 0; $view.info = 1; focus("pb-pause"); },
+      $view.osd && !isVoid($self.model.zapurl));
+
+// MENU opens/closes the grid.
+onEvent(menu,     { $view.info = 0; $view.osdpage = 0; $view.osd = 1; focus("chanlist"); }, !$view.osd);
+onEvent(menu,     { $view.osd = 0; focus("zaproot"); }, $view.osd);
+onEvent(itemMenu, { $view.info = 0; $view.osd = 1; focus("chanlist"); }, !$view.osd);
+
+// UP/DOWN while watching opens the guide.
+onEvent(up,   { $view.info = 0; $view.osdpage = 0; $view.osd = 1; focus("chanlist");
+  fireEvent(deliverEvent($self.model.eventSink, "gridhome")); }, !$view.osd);
+onEvent(down, { $view.info = 0; $view.osdpage = 0; $view.osd = 1; focus("chanlist");
+  fireEvent(deliverEvent($self.model.eventSink, "gridhome")); }, !$view.osd);
+
+// CH± zap while watching; the info card appears on every zap.
+onEvent("Channel+", {
+  $view.info = 1;
+  fireEvent(deliverEvent($self.model.eventSink, "Channel+"));
+}, !$view.osd);
+onEvent("Channel-", {
+  $view.info = 1;
+  fireEvent(deliverEvent($self.model.eventSink, "Channel-"));
+}, !$view.osd);
+onEvent("Channel+", deliverEvent($self.model.eventSink, "Channel+"), $view.osd);
+onEvent("Channel-", deliverEvent($self.model.eventSink, "Channel-"), $view.osd);
+onEvent("PlayPause", deliverEvent($self.model.eventSink, "PlayPause"));
+
+// Numeric zap: digits not consumed by a text field are relayed as
+// Unicode events; the backend accumulates them and tunes the logical
+// channel number after a short timeout.
+onEvent("0", deliverEvent($self.model.eventSink));
+onEvent("1", deliverEvent($self.model.eventSink));
+onEvent("2", deliverEvent($self.model.eventSink));
+onEvent("3", deliverEvent($self.model.eventSink));
+onEvent("4", deliverEvent($self.model.eventSink));
+onEvent("5", deliverEvent($self.model.eventSink));
+onEvent("6", deliverEvent($self.model.eventSink));
+onEvent("7", deliverEvent($self.model.eventSink));
+onEvent("8", deliverEvent($self.model.eventSink));
+onEvent("9", deliverEvent($self.model.eventSink));
+
+// info card auto-hide (~5s)
+onInactivity(select(!$view.osd && $view.info, 5, 0), {
+  $view.info = 0;
+  focus("zaproot");
+});
+
+// thin cell border
+#define XcCellHair() {
+  widget(border, {
+    border: 0.05em;
+    color: 0.14;
+  });
+}
+
+widget(container_z, {
+
+  // OK while watching shows/hides the info card + player bar.
+  onEvent(activate, {
+    toggle($view.info);
+    focus(select($view.info, "pb-pause", "zaproot"));
+  }, !$view.osd && !isVoid($self.model.zapurl));
+
+  // Root focus holder — keeps directional events when the grid is
+  // closed.
+  widget(container_z, {
+    id: "zaproot";
+    // Constant focus weight, the Movian pattern: visibility is the
+    // hidden attribute's job, and the engine recovers focus with its
+    // hide-crawl. A state-dependent weight instead turns every grid
+    // open/close into an activation race — focus() targets whose
+    // weight is momentarily zero fall into a pending queue that only
+    // widget creation can resolve, and mid-flush weight activation
+    // steals focus back from the player bar.
+    focusable: true;
+  });
+
+  // black backdrop behind the UI when nothing is tuned — otherwise
+  // the theme background would show through
+  widget(quad, {
+    color: 0;
+    hidden: !isVoid($self.model.zapurl);
+  });
+
+  // placeholder before the first tune
+  widget(container_z, {
+    hidden: !isVoid($self.model.zapurl) || $view.osd;
+
+    widget(label, {
+      caption: _("Select a channel to start");
+      align: center;
+      size: 1.4em;
+      color: 0.7;
+    });
+  });
+
+  // ---- digit zap: number being typed (bottom right) ----
+  widget(container_x, {
+    align: right;
+    hidden: $self.model.numinput == "";
+
+    widget(container_z, {
+      padding: [0.9em, 0.5em];
+      margin: 1em;
+
+      widget(quad, {
+        color: [0.11, 0.13, 0.16];
+        alpha: 0.95;
+      });
+      widget(border, {
+        border: 0.06em;
+        color: [0.13, 0.59, 0.95];
+      });
+
+      widget(label, {
+        caption: $self.model.numinput;
+        size: 2.2em;
+        color: 1;
+        align: center;
+      });
+    });
+  });
+
+  // ---- info card (top left, after a zap) ----
+  widget(container_y, {
+    align: top;
+    hidden: isVoid($self.model.zapurl) || $view.osd || !$view.info;
+
+    widget(container_x, {
+      padding: 0.9em;
+
+      widget(container_z, {
+        width: 36em;
+
+        widget(quad, {
+          color: [0.06, 0.08, 0.10];
+          alpha: 0.92;
+        });
+
+        widget(container_x, {
+          padding: 0.9em;
+          spacing: 1em;
+
+          // channel number + name
+          widget(container_y, {
+            width: 7.5em;
+            spacing: 0.3em;
+
+            widget(label, {
+              caption: $self.model.zapnum;
+              size: 1.5em;
+              color: [0.565, 0.792, 0.976];
+              font: "skin://fonts/RobotoCondensed-Light.ttf";
+            });
+
+            widget(label, {
+              caption: $self.model.zaptitle;
+              size: 0.9em;
+              color: 0.75;
+              font: "skin://fonts/RobotoCondensed-Light.ttf";
+            });
+          });
+
+          // current + next programme
+          widget(container_y, {
+            filterConstraintX: true;
+            spacing: 0.35em;
+
+            widget(label, {
+              caption: $self.model.zapnowtitle;
+              size: 1.3em;
+              filterConstraintX: true;
+              ellipsize: true;
+            });
+
+            widget(container_x, {
+              spacing: 0.7em;
+              hidden: !($self.model.zapnowstop > $self.model.zapnowstart);
+
+              widget(label, {
+                caption: fmt("%s — %s",
+                             strftime($self.model.zapnowstart, "%H:%M"),
+                             strftime($self.model.zapnowstop, "%H:%M"));
+                size: 0.85em;
+                color: 0.7;
+              });
+
+              widget(container_x, {
+                weight: 1;
+                height: 0.35em;
+                align: center;
+
+                widget(quad, {
+                  weight: clamp(
+                    ($core.clock.unixtime - $self.model.zapnowstart) /
+                    ($self.model.zapnowstop - $self.model.zapnowstart), 0, 1);
+                  color: [0.9, 0.9, 0.9];
+                });
+                widget(quad, {
+                  weight: 1 - clamp(
+                    ($core.clock.unixtime - $self.model.zapnowstart) /
+                    ($self.model.zapnowstop - $self.model.zapnowstart), 0, 1);
+                  alpha: 0.25;
+                });
+              });
+
+              widget(label, {
+                caption: fmt("%d min",
+                  clamp(int(($self.model.zapnowstop -
+                             $core.clock.unixtime) / 60), 0, 9999));
+                size: 0.85em;
+                color: 0.7;
+              });
+            });
+
+            widget(label, {
+              hidden: isVoid($self.model.zapnowdesc) ||
+                      $self.model.zapnowdesc == "";
+              caption: $self.model.zapnowdesc;
+              size: 0.85em;
+              color: 0.6;
+              maxlines: 3;
+            });
+
+            widget(label, {
+              hidden: !($self.model.zapnextstart > 0);
+              caption: fmt("%s — %s   %s",
+                           strftime($self.model.zapnextstart, "%H:%M"),
+                           strftime($self.model.zapnextstop, "%H:%M"),
+                           $self.model.zapnexttitle);
+              size: 0.85em;
+              color: 0.55;
+              filterConstraintX: true;
+              ellipsize: true;
+            });
+          });
+        });
+      });
+
+      // top-right clock
+      space(1);
+      widget(container_z, {
+        widget(quad, {
+          color: [0.06, 0.08, 0.10];
+          alpha: 0.85;
+        });
+        widget(label, {
+          caption: strftime($core.clock.unixtime, "%H:%M");
+          padding: [0.8em, 0.35em];
+          size: 1em;
+          color: 0.85;
+        });
+      });
+    });
+  });
+
+  // ---- player bar (bottom, appears with the info card) ----
+  widget(container_y, {
+    align: bottom;
+    hidden: !$view.info || isVoid($self.model.zapurl);
+
+    // timeshift seekbar above the bar: buffer position, max =
+    // window — only appears when timeshift is active
+    widget(container_z, {
+      height: 1.6em;
+      hidden: !($self.model.tsBuf > 5);
+
+      widget(quad, {
+        color: [0.05, 0.06, 0.08];
+        alpha: 0.94;
+      });
+
+      widget(container_y, {
+        align: center;
+        padding: [1em, 0];
+        widget(slider_x, {
+          knobOverEdges: true;
+          clickable: true;
+          bind($self.model.tsPos);
+          max: $self.model.tsBuf;
+          widget(icon, {
+            source: "skin://icons/dot.png";
+          });
+          widget(container_y, {
+            space(1);
+            widget(quad, {
+              height: 3;
+            });
+          });
+        });
+      });
+    });
+
+    // the bar itself — fixed height like xctv: a container_z
+    // without height inside a container_y collapses
+    widget(container_z, {
+      height: 4.6em;
+
+      widget(quad, {
+        color: [0.05, 0.06, 0.08];
+        alpha: 0.94;
+      });
+
+      // accent thread on the top edge
+      widget(container_y, {
+        align: top;
+        widget(quad, {
+          height: 0.08em;
+          color: [0.13, 0.59, 0.95];
+        });
+      });
+
+      widget(container_x, {
+        padding: [1em, 0];
+        spacing: 1.1em;
+        align: center;
+
+        // channel number+name, current programme and progress
+        widget(container_y, {
+          weight: 1;
+          spacing: 0.35em;
+
+          widget(container_x, {
+            spacing: 0.8em;
+
+            widget(label, {
+              caption: $self.model.zapnum;
+              size: 1.1em;
+              color: [0.565, 0.792, 0.976];
+              font: "skin://fonts/RobotoCondensed-Light.ttf";
+            });
+
+            widget(label, {
+              caption: $self.model.zaptitle;
+              size: 1.05em;
+              color: 0.95;
+            });
+
+            widget(label, {
+              caption: fmt("%s — %s  %s",
+                           strftime($self.model.zapnowstart, "%H:%M"),
+                           strftime($self.model.zapnowstop, "%H:%M"),
+                           $self.model.zapnowtitle);
+              size: 0.85em;
+              color: 0.7;
+              hidden: !($self.model.zapnowstop > $self.model.zapnowstart);
+              filterConstraintX: true;
+              ellipsize: true;
+            });
+
+            widget(label, {
+              caption: $self.model.tsText;
+              size: 0.85em;
+              color: [0.9, 0.5, 0.3];
+            });
+          });
+
+          // current programme progress
+          widget(container_x, {
+            height: 0.35em;
+            hidden: !($self.model.zapnowstop > $self.model.zapnowstart);
+
+            widget(quad, {
+              weight: clamp(
+                ($core.clock.unixtime - $self.model.zapnowstart) /
+                ($self.model.zapnowstop - $self.model.zapnowstart), 0, 1);
+              color: [0.13, 0.59, 0.95];
+            });
+            widget(quad, {
+              weight: 1 - clamp(
+                ($core.clock.unixtime - $self.model.zapnowstart) /
+                ($self.model.zapnowstop - $self.model.zapnowstart), 0, 1);
+              alpha: 0.2;
+            });
+          });
+        });
+
+        // buttons: channel -/+, pause, audio/subs menus, system menu
+        widget(container_y, {
+          space(1);
+          widget(container_x, {
+            height: 3em;
+            spacing: 0.4em;
+
+          widget(container_z, {
+            id: "pb-prev";
+            focusable: true;
+            width: 3em;
+            onEvent(activate, {
+              fireEvent(deliverEvent($self.model.eventSink, "Channel-"));
+            });
+            widget(quad, {
+              additive: true;
+              alpha: 0.1 * isHovered() + 0.6 * isNavFocused();
+            });
+            widget(icon, {
+              size: 1.7em;
+              source: "skin://icons/ic_skip_previous_48px.svg";
+            });
+          });
+
+          widget(container_z, {
+            id: "pb-pause";
+            focusable: true;
+            width: 3em;
+            onEvent(activate, {
+              fireEvent(deliverEvent($self.model.eventSink, "PlayPause"));
+            });
+            widget(quad, {
+              additive: true;
+              alpha: 0.1 * isHovered() + 0.6 * isNavFocused();
+            });
+            widget(icon, {
+              size: 1.7em;
+              source: translate($self.model.paused,
+                                "skin://icons/ic_pause_48px.svg",
+                                0,
+                                "skin://icons/ic_play_arrow_48px.svg");
+            });
+          });
+
+          widget(container_z, {
+            id: "pb-next";
+            focusable: true;
+            width: 3em;
+            onEvent(activate, {
+              fireEvent(deliverEvent($self.model.eventSink, "Channel+"));
+            });
+            widget(quad, {
+              additive: true;
+              alpha: 0.1 * isHovered() + 0.6 * isNavFocused();
+            });
+            widget(icon, {
+              size: 1.7em;
+              source: "skin://icons/ic_skip_next_48px.svg";
+            });
+          });
+
+          widget(container_z, {
+            id: "pb-audio";
+            focusable: true;
+            width: 3em;
+            onEvent(activate, {
+              $view.osdpage = select($view.osdpage == 2, 0, 2);
+              focus(select($view.osdpage == 2, "audiolist", "pb-audio"));
+            });
+            widget(quad, {
+              additive: true;
+              alpha: 0.1 * isHovered() + 0.6 * isNavFocused();
+            });
+            widget(icon, {
+              size: 1.7em;
+              source: "skin://icons/ic_audiotrack_48px.svg";
+            });
+          });
+
+          widget(container_z, {
+            id: "pb-subs";
+            focusable: true;
+            width: 3em;
+            onEvent(activate, {
+              $view.osdpage = select($view.osdpage == 3, 0, 3);
+              focus(select($view.osdpage == 3, "sublist", "pb-subs"));
+            });
+            widget(quad, {
+              additive: true;
+              alpha: 0.1 * isHovered() + 0.6 * isNavFocused();
+            });
+            widget(icon, {
+              size: 1.7em;
+              source: "skin://icons/ic_subtitles_48px.svg";
+            });
+          });
+
+          widget(container_z, {
+            id: "pb-menu";
+            focusable: true;
+            width: 3em;
+            onEvent(activate, {
+              $view.osdpage = select($view.osdpage == 5, 0, 5);
+              focus(select($view.osdpage == 5, "osd_main", "pb-menu"));
+            });
+            widget(quad, {
+              additive: true;
+              alpha: 0.1 * isHovered() + 0.6 * isNavFocused();
+            });
+            widget(icon, {
+              size: 1.7em;
+              source: "skin://icons/ic_menu_48px.svg";
+            });
+          });
+          });
+        });
+      });
+    });
+  });
+
+  // ---- grid TV guide ----
+  // The iir tail on hidden defers the focus-leave of the channel
+  // list a few frames: the pending focus queued by the back/OK
+  // handlers resolves before the engine re-resolves orphans
+  // (same mechanism the original animated sidebar relied on).
+  widget(container_z, {
+    hidden: iir($view.osd, 3) < 0.01;
+    filterConstraintX: true;
+
+    // dimming over the video for cell readability
+    widget(quad, {
+      color: 0;
+      alpha: 0.35;
+    });
+
+    widget(container_y, {
+
+      // ---- time ruler ----
+      widget(container_z, {
+        height: 2em;
+
+        widget(container_x, {
+          widget(quad, { width: 17em; alpha: 0; });
+
+          cloner($self.model.gridslots, container_z, {
+            weight: $self.metadata.stop - $self.metadata.start;
+            filterConstraintX: true;
+
+            widget(quad, {
+              color: 0;
+              alpha: 0.65;
+            });
+            XcCellHair();
+
+            widget(label, {
+              caption: strftime($self.metadata.start, "%H:%M");
+              padding: [0.6em, 0];
+              size: 0.85em;
+              color: 0.7;
+              align: left;
+            });
+          });
+        });
+
+        // date+time cell overlaid on the channel column
+        widget(container_z, {
+          width: 17em;
+          align: left;
+
+          widget(quad, {
+            color: 0;
+            alpha: 0.65;
+          });
+          XcCellHair();
+
+          widget(label, {
+            caption: fmt("%s, %s",
+                         strftime($core.clock.unixtime, "%d/%m"),
+                         strftime($core.clock.unixtime, "%H:%M"));
+            padding: [0.7em, 0];
+            size: 0.85em;
+            color: 0.75;
+            align: left;
+          });
+        });
+      });
+
+      // ---- channel rows + now-line ----
+      widget(container_z, {
+
+        widget(list_y, {
+          id: "chanlist";
+          navWrap: true;
+          chaseFocus: true;
+          filterConstraintY: true;
+
+          // Focused channel node — the description strip below the
+          // grid binds its win* metadata. Same pattern as
+          // tvchannels.view: focusedChild belongs in the list
+          // scope, never inside the row cloner.
+          $view.focused <- focusedChild();
+
+          cloner($self.model.nodes, container_x, {
+
+            height: 2.9em;
+            focusable: true;
+            selectOnFocus: true;
+
+            // the tuned channel suggests the initial focus
+            suggestFocus($self.metadata.xidx == $parent.model.zapidx);
+
+            // RIGHT/LEFT: scroll the time window forward/backward
+            // by 30 minutes — the backend rebuilds ruler and cells;
+            // consumed so they don't open the sidebar
+            onEvent(right, {
+              fireEvent(deliverEvent($parent.model.eventSink, "gridfwd"));
+            }, true);
+            onEvent(left, {
+              fireEvent(deliverEvent($parent.model.eventSink, "gridback"));
+            }, true);
+
+            // OK: tune and close the guide
+            onEvent(activate, {
+              $view.osd = 0;
+              $view.info = 1;
+              focus("zaproot");
+              fireEvent(deliverEvent($parent.model.eventSink,
+                                     fmt("watch:%d", $self.metadata.xidx)));
+            });
+
+            // ---- channel cell ----
+            widget(container_z, {
+              width: 17em;
+
+              widget(quad, {
+                color: select(isNavFocused(),
+                              [0.10, 0.20, 0.30], 0);
+                alpha: select(isNavFocused(), 0.95, 0.6);
+              });
+              XcCellHair();
+
+              widget(container_x, {
+
+                widget(label, {
+                  caption: $self.metadata.num;
+                  width: 3em;
+                  align: right;
+                  padding: [0.4em, 0];
+                  size: 1em;
+                  color: [0.565, 0.792, 0.976];
+                  font: "skin://fonts/RobotoCondensed-Light.ttf";
+                });
+
+                widget(label, {
+                  caption: $self.metadata.title;
+                  padding: [0.5em, 0];
+                  size: 0.95em;
+                  color: select(isNavFocused(), 1, 0.9);
+                  filterConstraintX: true;
+                  ellipsize: true;
+                  align: left;
+                });
+              });
+            });
+
+            // ---- programme cells ----
+            cloner($self.metadata.gridcells, container_z, {
+              weight: $self.metadata.stop - $self.metadata.start;
+              filterConstraintX: true;
+
+              widget(quad, {
+                color: select($self.metadata.cur,
+                              [0.08, 0.17, 0.24], 0);
+                alpha: select($self.metadata.cur, 0.9, 0.55);
+              });
+              XcCellHair();
+
+              widget(container_y, {
+
+                widget(label, {
+                  caption: select($self.metadata.empty,
+                                 _("No information"),
+                                  $self.metadata.title);
+                  padding: [0.6em, 0];
+                  size: 0.85em;
+                  color: select(
+                    $self.metadata.empty,
+                    0.45,
+                    select($self.metadata.stop <
+                           $core.clock.unixtime, 0.5, 0.95));
+                  align: left;
+                  filterConstraintX: true;
+                  ellipsize: true;
+                });
+
+                space(1);
+
+                // progress strip inside the current cell
+                widget(container_x, {
+                  height: 0.18em;
+                  hidden: !$self.metadata.cur;
+
+                  widget(quad, {
+                    weight: clamp(
+                      ($core.clock.unixtime - $self.metadata.start) /
+                      ($self.metadata.stop - $self.metadata.start),
+                      0, 1);
+                    filterConstraintX: true;
+                    color: [0.13, 0.59, 0.95];
+                  });
+                  widget(quad, {
+                    weight: 1 - clamp(
+                      ($core.clock.unixtime - $self.metadata.start) /
+                      ($self.metadata.stop - $self.metadata.start),
+                      0, 1);
+                    filterConstraintX: true;
+                    alpha: 0.25;
+                  });
+                });
+              });
+            });
+          });
+        });
+
+        // vertical now-line across the grid
+        widget(container_x, {
+          hidden: $self.model.nowoff < 0 ||
+                  $self.model.nowoff > $self.model.gridspan;
+
+          widget(quad, {
+            width: 17em;
+            alpha: 0;
+          });
+
+          widget(quad, {
+            weight: $self.model.nowoff + 0;
+            filterConstraintX: true;
+            alpha: 0;
+          });
+          widget(quad, {
+            width: 0.15em;
+            color: [0.13, 0.59, 0.95];
+          });
+          widget(quad, {
+            weight: $self.model.gridspan - $self.model.nowoff;
+            filterConstraintX: true;
+            alpha: 0;
+          });
+        });
+      });
+
+    });
+
+    // ---- description strip ----
+    // Window-start programme of the focused channel, overlaid at
+    // the bottom of the grid exactly like the player bar overlay:
+    // inside the container_y it would get zero height — the
+    // channel list claims all the vertical space there.
+    widget(container_y, {
+      id: "descstrip";
+      align: bottom;
+      hidden: !($view.focused.metadata.winstart > 0);
+
+      widget(container_z, {
+        height: 4.6em;
+
+        widget(quad, {
+          color: 0;
+          alpha: 0.8;
+        });
+
+        widget(container_y, {
+          padding: [1.2em, 0.5em];
+
+          widget(label, {
+            caption: fmt("%s — %s   %s",
+                         strftime($view.focused.metadata.winstart,
+                                  "%H:%M"),
+                         strftime($view.focused.metadata.winstop,
+                                  "%H:%M"),
+                         $view.focused.metadata.wintitle);
+            size: 0.95em;
+            color: 1;
+            align: left;
+            filterConstraintX: true;
+            ellipsize: true;
+          });
+
+          widget(label, {
+            caption: $view.focused.metadata.windesc;
+            size: 0.8em;
+            color: 0.75;
+            align: left;
+            maxlines: 2;
+            filterConstraintX: true;
+            ellipsize: true;
+          });
+        });
+      });
+    });
+  });
+
+  // ---- left sidebar: audio/subtitle track menus ----
+  // Block borrowed from the original tvplay: pages 2=audio and
+  // 3=subs inside a left-anchored slider; the channels page no
+  // longer exists — the grid covers that role.
+  widget(container_y, {
+
+    widget(container_x, {
+      filterConstraintY: true;
+
+      widget(displacement, {
+        hidden: iir($view.osdpage == 2 || $view.osdpage == 3, 3) < 0.01;
+        width: 22em;
+        scaling: [1.2 - iir($view.osdpage == 2 || $view.osdpage == 3, 3) * 0.2,
+                  1.2 - iir($view.osdpage == 2 || $view.osdpage == 3, 3) * 0.2,
+                  1];
+
+      widget(container_z, {
+
+        onEvent(left, {
+          $view.osdpage = 0;
+          focus("pb-audio");
+        }, true, false);
+
+        widget(quad, {
+          color: 0;
+          alpha: iir($view.osdpage == 2 || $view.osdpage == 3, 4) * 0.8;
+        });
+
+        widget(layer, {
+
+          // --- audio ---
+          widget(container_y, {
+            hidden: $view.osdpage != 2;
+            widget(label, {
+              caption:_("Audio");
+              size: 1.5em;
+              height: 3em;
+              align: center;
+            });
+            widget(list_y, {
+              id: "audiolist";
+              navWrap: true;
+              chaseFocus: true;
+              filterConstraintY: true;
+
+              cloner($self.model.audioTracks, container_z, {
+                height: 2.4em;
+                focusable: true;
+                ListItemBevel();
+                ListItemHighlight();
+
+                onEvent(activate, {
+                  fireEvent(deliverEvent($parent.model.eventSink,
+                                         fmt("selaudio:%s",
+                                             $self.trackId)));
+                });
+
+                widget(container_x, {
+                  widget(icon, {
+                    source: "skin://icons/ic_check_48px.svg";
+                    alpha: iir($self.sel, 4);
+                    width: 2em;
+                    align: center;
+                    size: 1.4em;
+                  });
+                  widget(label, {
+                    caption: $self.title;
+                    padding: [0.8em, 0.5em];
+                    filterConstraintX: true;
+                    ellipsize: true;
+                  });
+                });
+              });
+            });
+          });
+
+          // --- subtitles ---
+          widget(container_y, {
+            hidden: $view.osdpage != 3;
+            widget(label, {
+              caption:_("Subtitles");
+              size: 1.5em;
+              height: 3em;
+              align: center;
+            });
+            widget(list_y, {
+              id: "sublist";
+              navWrap: true;
+              chaseFocus: true;
+              filterConstraintY: true;
+
+              cloner($self.model.subTracks, container_z, {
+                height: 2.4em;
+                focusable: true;
+                ListItemBevel();
+                ListItemHighlight();
+
+                onEvent(activate, {
+                  fireEvent(deliverEvent($parent.model.eventSink,
+                                         fmt("selsub:%s",
+                                             $self.trackId)));
+                });
+
+                widget(container_x, {
+                  widget(icon, {
+                    source: "skin://icons/ic_check_48px.svg";
+                    alpha: iir($self.sel, 4);
+                    width: 2em;
+                    align: center;
+                    size: 1.4em;
+                  });
+                  widget(label, {
+                    caption: $self.title;
+                    padding: [0.8em, 0.5em];
+                    filterConstraintX: true;
+                    ellipsize: true;
+                  });
+                });
+              });
+            });
+          });
+
+        });
+      });
+    });
+
+    // flexible filler — click/OK closes the menu
+    widget(dummy, {
+      clickable: true;
+      hidden: !($view.osdpage == 2 || $view.osdpage == 3);
+      onEvent(activate, {
+        $view.osdpage = 0;
+      });
+    });
+    });
+
+    widget(container_z, {
+      height: 5em;
+    });
+  });
+
+  // ---- Movian system menu — right side (osdpage 5) ----
+  widget(container_y, {
+    widget(container_x, {
+      filterConstraintY: true;
+
+      widget(dummy, {
+        clickable: $view.osdpage == 5;
+        onEvent(activate, {
+          $view.osdpage = 0;
+        });
+        widget(quad, {
+          color: 0;
+          alpha: iir($view.osdpage == 5, 4) * 0.4;
+        });
+      });
+
+      widget(displacement, {
+        hidden: iir($view.osdpage == 5, 3) < 0.01;
+        width: 22em;
+        scaling: [1.2 - iir($view.osdpage == 5, 3) * 0.2,
+                  1.2 - iir($view.osdpage == 5, 3) * 0.2,
+                  1];
+
+        widget(container_z, {
+
+          onEvent(left, {
+            $view.osdpage = 0;
+          }, true, false);
+
+          widget(quad, {
+            color: 0;
+            alpha: iir($view.osdpage == 5, 4) * 0.8;
+          });
+
+          widget(layer, {
+#import "skin://styles/style_sidebar.view"
+
+            widget(loader, {
+              autohide: true;
+              alpha: iir($view.osdpage == 5, 4);
+              source: select($view.osdpage == 5,
+                             "skin://osd/osd_tv.view", "");
+            });
+          });
+        });
+      });
+    });
+
+    widget(container_z, {
+      height: 5em;
+    });
+  });
+});

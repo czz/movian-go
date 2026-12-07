@@ -129,6 +129,68 @@ func tvMergeEvents(native, xml []epg.Event) []epg.Event {
 	return out
 }
 
+// tvGridSpan — the EPG grid spans 3 hours, aligned to half-hour
+// slots and starting one slot in the past so the current programme
+// never sits flush against the left edge.
+const tvGridSpan = 3 * 3600
+
+// tvGridWindow — rolling guide window [w0,w1) for `now` (unix).
+func tvGridWindow(now time.Time) (int64, int64) {
+	u := now.Unix()
+	w0 := u/1800*1800 - 1800
+	return w0, w0 + tvGridSpan
+}
+
+// tvGridCell — one programme cell of the EPG grid: times clipped to
+// the window (estart/estop carry the untruncated programme times),
+// empty cells padding the gaps so every row sums exactly to the
+// window span and columns stay aligned across channels.
+type tvGridCell struct {
+	Title, Desc   string
+	Start, Stop   int64
+	EStart, EStop int64
+	Cur, Empty    bool
+}
+
+// tvGridCells — clip a channel's sorted events to the rolling grid
+// window and gap-fill with empty cells. Events outside the window
+// are dropped; partial overlaps are truncated to the window edges.
+func tvGridCells(evs []epg.Event, now time.Time, shiftMin int64) []tvGridCell {
+	w0, w1 := tvGridWindow(now)
+	w0 += shiftMin * 60
+	w1 += shiftMin * 60
+	u := now.Unix()
+	var cells []tvGridCell
+	t := w0
+	for i := range evs {
+		e := &evs[i]
+		if e.Stop <= w0 || e.Start >= w1 {
+			continue
+		}
+		s := max(e.Start, w0)
+		e2 := min(e.Stop, w1)
+		if s > t {
+			cells = append(cells, tvGridCell{
+				Start: t, Stop: s, EStart: t, EStop: s,
+				Empty: true,
+			})
+		}
+		cells = append(cells, tvGridCell{
+			Title: e.Title, Desc: e.Desc, Start: s, Stop: e2,
+			EStart: e.Start, EStop: e.Stop,
+			Cur: e.Start <= u && e.Stop > u,
+		})
+		t = e2
+	}
+	if t < w1 {
+		cells = append(cells, tvGridCell{
+			Start: t, Stop: w1, EStart: t, EStop: w1,
+			Empty: true,
+		})
+	}
+	return cells
+}
+
 // eitToEPG adapts broadcast EIT events to the epg.Event shape used by
 // the prop layer. Broadcast descriptions come from the short_event
 // text first; when absent the extended_event text substitutes.

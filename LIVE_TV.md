@@ -22,30 +22,32 @@ under the GLW UI. This is the only way on certified boxes — the TS is
 usually not reachable by apps (e.g. on the TIM box the feeder files
 under `/mnt/dtvfs` are permission-locked even to adb shell).
 
-One `TvView` session is shared between two pages:
+A single page (`tvinput:`) hosts the whole experience: the video is
+always full screen behind the UI, and a semi-transparent EPG grid
+sits on top of it — channel column on the left, programme cells
+clipped to a rolling 3-hour window, a now-line, a channel info card
+and a player bar. There is no separate channel-list page and no PiP:
+the whole screen is already live video. One `TvView` session backs
+the page; backing out of Live TV untunes and releases it.
 
-- **Channel list** (`tvinput:`) — channel list on the left, a live
-  preview (PiP) top-right, EPG panel below it. Pausing on a channel
-  for ~0.7 s zaps the preview to it.
-- **Full screen** (`tvinput:play/<input>/<channel>`) — the playing
-  channel plus OSD: channel/EPG sidebar, audio and subtitle track
-  pickers, timeshift if the input supports it.
-
-Moving between the two pages hands the session over without
-re-tuning. Backing out of Live TV entirely untunes and releases the
-session.
+Nothing is tuned while you browse the grid — zapping happens only on
+an explicit action (OK on a channel row, Channel±, numeric zap), so
+scrolling the guide never interrupts what you are watching.
 
 ### Navigation
 
 | Remote key | Action |
 |---|---|
-| Up / Down | Move in the channel list |
-| Right | Enter the EPG panel |
-| Left | Back to the channel list |
-| OK / Enter | Channel list → tune preview; on an EPG row → tune that channel; in the list on a channel → full screen |
-| Back | OSD closes first; next Back leaves the page (session released on exit) |
-| PageUp / PageDown | Channel up/down during playback |
-| 0–9 | Numeric zap during playback: type the logical channel number (shown top-centre); ~2 s after the last digit the matching channel is tuned. No match simply clears the input. Digits typed into a text field still go to the field |
+| Up / Down | While watching: open the guide. In the grid: move across channels |
+| OK / Enter | In the grid: tune that channel and close the guide. While watching: show/hide the info card + player bar |
+| Back | While watching: reopen the guide. In the grid: leave Live TV (session released) |
+| Menu | Open/close the guide grid |
+| Channel± (or PageUp/PageDown) | Zap up/down; works both while watching and inside the grid |
+| 0–9 | Numeric zap: type the logical channel number (shown bottom-right); ~2 s after the last digit the matching channel is tuned. No match simply clears the input. Digits typed into a text field still go to the field |
+
+The player bar (shown with the info card) carries guide/channel±/
+pause/audio/subtitle buttons and the timeshift seekbar when the
+input supports timeshifting.
 
 ## Channel discovery (Android)
 
@@ -195,8 +197,8 @@ signature.
 On Android TV the vendor's input service can parse guide data (EIT)
 from the broadcast stream and write it into `TvContract.Programs`.
 Movian queries the readable provider rows in one pass, groups them by
-`channelId`, and uses them in both the channel-list EPG panel and the
-full-screen sidebar. Native provider rows win wherever they exist;
+`channelId`, and uses them in the guide grid, the info card and the
+player bar. Native provider rows win wherever they exist;
 XMLTV fills the rest of the day the native rows do not cover — a
 vendor scanner that only writes the present/following pair no longer
 leaves the rest of the schedule blank. Overlapping rows are dropped
@@ -232,14 +234,14 @@ The feed URL itself resolves in this order:
 2. The sidecar `tv_channels.json`'s `epgUrl` key — a fallback
    default only; a user-entered value always wins.
 
-The XMLTV guide is shared by both TV pages and re-downloaded every
+The XMLTV guide is re-downloaded every
 three hours (the upstream feed is regenerated with schedule
-corrections during the day); each channel's panel shows the programme
-currently on air first, then the following ~24 h. Neither source is a
-one-shot snapshot: the channel list re-reads the merged schedule
-every minute while open and every time you navigate back to it
+corrections during the day). Neither source is a
+one-shot snapshot: the page re-reads the merged schedule
+every minute while open
 (rewriting only channels whose rendered state actually changed), so
-now/next roll over on their own and native rows the vendor scanner
+grid cells, now/next and the info card roll over on their own and
+native rows the vendor scanner
 writes late are picked up without reopening Live TV. The same
 live re-read applies to the Linux/DVB channel list. XMLTV matching
 is by channel name and tolerant
