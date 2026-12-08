@@ -143,46 +143,22 @@ widget(container_z, {
     });
   });
 
-  // ---- digit zap: number being typed (right center) ----
-  widget(container_y, {
-    align: center;
-    hidden: $self.model.numinput == "";
-
-    widget(container_x, {
-      height: 4em;
-      margin: 1em;
-      align: right;
-
-      widget(container_z, {
-        widget(quad, {
-          color: [0.11, 0.13, 0.16];
-          alpha: 0.95;
-        });
-
-        widget(container_y, {
-          padding: [0.9em, 0.5em];
-
-          widget(label, {
-            caption: $self.model.numinput;
-            size: 2.2em;
-            color: 1;
-            align: center;
-          });
-        });
-      });
-    });
-  });
-
-  // ---- info card (top left, after a zap) ----
+  // ---- top row: info card (left) + digit zap input (right) ----
+  // Same row so the digit box stretches to the card height exactly
+  // like the clock it replaces. The card stays up while digits are
+  // being typed — a zap is imminent anyway — so the two boxes are
+  // always the same height when both on screen.
   widget(container_y, {
     align: top;
-    hidden: isVoid($self.model.zapurl) || $view.osd || !$view.info;
 
     widget(container_x, {
       padding: 0.9em;
 
+      // ---- info card (top left, after a zap) ----
       widget(container_z, {
         width: 36em;
+        hidden: isVoid($self.model.zapurl) || $view.osd ||
+                (!$view.info && $self.model.numinput == "");
 
         widget(quad, {
           color: [0.06, 0.08, 0.10];
@@ -289,20 +265,26 @@ widget(container_z, {
         });
       });
 
-      // top-right clock
       space(1);
+
+      // ---- digit zap: number being typed — replaces the clock,
+      // stretches to the info card height like the clock did ----
       widget(container_z, {
+        hidden: $self.model.numinput == "";
+
         widget(quad, {
           color: [0.06, 0.08, 0.10];
           alpha: 0.85;
         });
+
         widget(label, {
-          caption: strftime($view.nowunix, "%H:%M");
+          caption: $self.model.numinput;
           padding: [0.8em, 0.35em];
-          size: 1em;
-          color: 0.85;
+          size: 1.5em;
+          color: 1;
         });
       });
+
     });
   });
 
