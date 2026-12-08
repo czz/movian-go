@@ -8,7 +8,7 @@ package core
 import (
 	"fmt"
 	"sort"
-	"strings"
+	"strconv"
 	"time"
 
 	"github.com/czz/movian-go/internal/dvb"
@@ -77,23 +77,42 @@ type chanEvProps struct {
 // courier storm on a 100-channel lineup).
 func epgEventsSig(evs []epg.Event, now time.Time) string {
 	u := now.Unix()
-	var b strings.Builder
+	h := uint64(14695981039346656037) // FNV-1a offset basis
+	add := func(v byte) {
+		h ^= uint64(v)
+		h *= 1099511628211
+	}
+	addU64 := func(v uint64) {
+		for i := 0; i < 8; i++ {
+			add(byte(v))
+			v >>= 8
+		}
+	}
+	addString := func(s string) {
+		addU64(uint64(len(s)))
+		for i := 0; i < len(s); i++ {
+			add(s[i])
+		}
+	}
 	curDone, nextDone := false, false
 	for i := range evs {
 		e := &evs[i]
-		fmt.Fprintf(&b, "%d|%d|%s|%s|", e.Start, e.Stop, e.Title, e.Desc)
+		addU64(uint64(e.Start))
+		addU64(uint64(e.Stop))
+		addString(e.Title)
+		addString(e.Desc)
 		isCur := e.Start <= u && e.Stop > u
 		if isCur && !curDone {
-			b.WriteByte('C')
+			add('C')
 			curDone = true
 		}
 		if !isCur && !nextDone && e.Start > u {
-			b.WriteByte('N')
+			add('N')
 			nextDone = true
 		}
-		b.WriteByte(';')
+		add(0)
 	}
-	return b.String()
+	return strconv.FormatUint(h, 16)
 }
 
 // tvMergeEvents — merge a channel's native (EIT/provider) schedule

@@ -22,7 +22,7 @@
 //   "gridfwd" / "gridback" / "gridhome" — time-window scrolling
 //   unicode digits — numeric zap
 // The backend writes: model.zapurl (visibility token), zapidx/num/
-// title, zapnow*/zapnext*, numinput, gridslots, gridspan/nowoff,
+// title, zapnow*/zapnext*, numinput, gridslots, gridspan/nowoff/nowunix,
 // nodes with per-channel metadata.gridcells, audioTracks/subTracks
 // for the menus, tsPos/tsBuf/tsText/paused for timeshift.
 
@@ -36,6 +36,8 @@ delta($ui.fullwindow, isVisible());
 $view.osd  = isVoid($self.model.zapurl);
 $view.info = !isVoid($self.model.zapurl);
 $view.osdpage = 0;   // 0 none · 2 audio · 3 subtitles · 5 system menu
+
+$view.nowunix = $self.model.nowunix;
 
 // ---- page keys ----
 
@@ -242,13 +244,13 @@ widget(container_z, {
 
                 widget(quad, {
                   weight: clamp(
-                    ($core.clock.unixtime - $self.model.zapnowstart) /
+                    ($view.nowunix - $self.model.zapnowstart) /
                     ($self.model.zapnowstop - $self.model.zapnowstart), 0, 1);
                   color: [0.9, 0.9, 0.9];
                 });
                 widget(quad, {
                   weight: 1 - clamp(
-                    ($core.clock.unixtime - $self.model.zapnowstart) /
+                    ($view.nowunix - $self.model.zapnowstart) /
                     ($self.model.zapnowstop - $self.model.zapnowstart), 0, 1);
                   alpha: 0.25;
                 });
@@ -257,7 +259,7 @@ widget(container_z, {
               widget(label, {
                 caption: fmt("%d min",
                   clamp(int(($self.model.zapnowstop -
-                             $core.clock.unixtime) / 60), 0, 9999));
+                             $view.nowunix) / 60), 0, 9999));
                 size: 0.85em;
                 color: 0.7;
               });
@@ -295,7 +297,7 @@ widget(container_z, {
           alpha: 0.85;
         });
         widget(label, {
-          caption: strftime($core.clock.unixtime, "%H:%M");
+          caption: strftime($view.nowunix, "%H:%M");
           padding: [0.8em, 0.35em];
           size: 1em;
           color: 0.85;
@@ -403,13 +405,13 @@ widget(container_z, {
 
             widget(quad, {
               weight: clamp(
-                ($core.clock.unixtime - $self.model.zapnowstart) /
+                ($view.nowunix - $self.model.zapnowstart) /
                 ($self.model.zapnowstop - $self.model.zapnowstart), 0, 1);
               color: [0.13, 0.59, 0.95];
             });
             widget(quad, {
               weight: 1 - clamp(
-                ($core.clock.unixtime - $self.model.zapnowstart) /
+                ($view.nowunix - $self.model.zapnowstart) /
                 ($self.model.zapnowstop - $self.model.zapnowstart), 0, 1);
               alpha: 0.2;
             });
@@ -595,8 +597,8 @@ widget(container_z, {
 
           widget(label, {
             caption: fmt("%s, %s",
-                         strftime($core.clock.unixtime, "%d/%m"),
-                         strftime($core.clock.unixtime, "%H:%M"));
+                         strftime($view.nowunix, "%d/%m"),
+                         strftime($view.nowunix, "%H:%M"));
             padding: [0.7em, 0];
             size: 0.85em;
             color: 0.75;
@@ -709,7 +711,7 @@ widget(container_z, {
                     $self.metadata.empty,
                     0.45,
                     select($self.metadata.stop <
-                           $core.clock.unixtime, 0.5, 0.95));
+                           $view.nowunix, 0.5, 0.95));
                   align: left;
                   filterConstraintX: true;
                   ellipsize: true;
@@ -724,7 +726,7 @@ widget(container_z, {
 
                   widget(quad, {
                     weight: clamp(
-                      ($core.clock.unixtime - $self.metadata.start) /
+                      ($view.nowunix - $self.metadata.start) /
                       ($self.metadata.stop - $self.metadata.start),
                       0, 1);
                     filterConstraintX: true;
@@ -732,7 +734,7 @@ widget(container_z, {
                   });
                   widget(quad, {
                     weight: 1 - clamp(
-                      ($core.clock.unixtime - $self.metadata.start) /
+                      ($view.nowunix - $self.metadata.start) /
                       ($self.metadata.stop - $self.metadata.start),
                       0, 1);
                     filterConstraintX: true;

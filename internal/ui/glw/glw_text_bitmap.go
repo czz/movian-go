@@ -93,6 +93,10 @@ func glwTextBitmapLayout(w *Glw, rc *glwRctx) {
 
 	gr.grCanExternalize = 0
 
+	if gtb.gtbState == gtbIdle && gtb.gtbCaptionSet {
+		gtbRealize(gtb)
+	}
+
 	// Initialize renderers
 
 	if !glwRendererStarted(&gtb.gtbTextRenderer) {
@@ -488,6 +492,12 @@ func glwTextBitmapCallback(w *Glw, opaque any, signal glwSignal,
 	switch signal {
 	case glwSignalDestroy:
 		gtbUnbind(gtb)
+	case glwSignalActive:
+		if gtb.gtbDeferredRealize ||
+			(gtb.gtbState == gtbIdle && gtb.gtbCaptionSet) {
+			gtb.gtbDeferredRealize = false
+			gtbRealize(gtb)
+		}
 	case glwSignalInactive:
 		gtbInactive(gtb)
 	}
@@ -583,10 +593,35 @@ func glwTextBitmapEvent(w *Glw, e *eventpkg.Event) int {
 	return 0
 }
 
+func gtbEffectivelyHidden(w *Glw) bool {
+	gtb := (*GlwTextBitmap)(unsafe.Pointer(w))
+	for x := w; x != nil; x = x.glwParent {
+		if x.glwFlags&glwHidden == 0 {
+			continue
+		}
+		if x == w && w.glwFlags2&glw2Autohide != 0 &&
+			gtb.gtbUcLen > 0 {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
 // C: static void gtb_realize (glw_text_bitmap.c:713-738)
 func gtbRealize(gtb *GlwTextBitmap) {
 	gr := gtb.w.glwRoot
 	direct := gtb.gtbMaxlines > 1
+
+	if gtbEffectivelyHidden(&gtb.w) {
+		if gtb.gtbState == gtbValid || gtb.gtbState == gtbNeedRender {
+			gtb.gtbImage.Release()
+			gtb.gtbImage = nil
+			gtb.gtbState = gtbIdle
+		}
+		gtb.gtbDeferredRealize = true
+		return
+	}
 
 	if gtb.gtbState != gtbIdle && gtb.gtbState != gtbValid {
 		gtb.gtbDeferredRealize = true

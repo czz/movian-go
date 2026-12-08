@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -37,6 +38,8 @@ type Event struct {
 type Guide struct {
 	progs     map[string][]Event // "#id:"+xmltv channel id -> schedule
 	alias     map[string]string  // normalized display-name/id -> "#id:"+id
+	resolveMu sync.RWMutex
+	resolved  map[string]string // raw tuner name -> "#id:"+id cache
 	FetchedAt time.Time
 }
 
@@ -44,13 +47,19 @@ type Guide struct {
 // "Rai Uno HD": lowercase, strip diacritics, drop parenthetical
 // suffixes ("(provvisorio)"), drop non-alnum, drop the standalone
 // quality suffixes (hd, sd, uhd, 4k, plus).
+var (
+	normalizeMu sync.Mutex
+	normalizeTr = transform.Chain(norm.NFD,
+		runes.Remove(runes.In(unicode.Mn)), norm.NFC)
+)
+
 func normalizeName(s string) string {
 	if i := strings.IndexByte(s, '('); i >= 0 {
 		s = s[:i]
 	}
-	t := transform.Chain(norm.NFD, runes.Remove(runes.In(unicode.Mn)),
-		norm.NFC)
-	out, _, err := transform.String(t, s)
+	normalizeMu.Lock()
+	out, _, err := transform.String(normalizeTr, s)
+	normalizeMu.Unlock()
 	if err != nil {
 		out = s
 	}
@@ -126,8 +135,9 @@ func pickText(ts []xtvText) string {
 // Go: wrapped io.EOF is normal end-of-stream; XML syntax errors still propagate.
 func ParseXMLTV(r io.Reader, keepFn func(normName string) bool) (*Guide, error) {
 	g := &Guide{
-		progs: make(map[string][]Event),
-		alias: make(map[string]string),
+		progs:    make(map[string][]Event),
+		alias:    make(map[string]string),
+		resolved: make(map[string]string),
 	}
 	// Some generators prepend a UTF-8 BOM; encoding/xml rejects it.
 	br := bufio.NewReader(r)
@@ -135,6 +145,15 @@ func ParseXMLTV(r io.Reader, keepFn func(normName string) bool) (*Guide, error) 
 		br.Discard(3)
 	}
 	dec := xml.NewDecoder(br)
+	normCache := map[string]string{}
+	norm := func(s string) string {
+		if v, ok := normCache[s]; ok {
+			return v
+		}
+		v := normalizeName(s)
+		normCache[s] = v
+		return v
+	}
 	for {
 		tok, err := dec.Token()
 		if errors.Is(err, io.EOF) {
@@ -156,11 +175,11 @@ func ParseXMLTV(r io.Reader, keepFn func(normName string) bool) (*Guide, error) 
 			key := "#id:" + ch.ID
 			match := keepFn == nil
 			if !match {
-				if keepFn(normalizeName(ch.ID)) {
+				if keepFn(norm(ch.ID)) {
 					match = true
 				} else {
 					for _, n := range ch.Names {
-						if keepFn(normalizeName(n.Value)) {
+						if keepFn(norm(n.Value)) {
 							match = true
 							break
 						}
@@ -170,16 +189,16 @@ func ParseXMLTV(r io.Reader, keepFn func(normName string) bool) (*Guide, error) 
 			if !match {
 				continue
 			}
-			g.alias[normalizeName(ch.ID)] = key
+			g.alias[norm(ch.ID)] = key
 			for _, n := range ch.Names {
-				g.alias[normalizeName(n.Value)] = key
+				g.alias[norm(n.Value)] = key
 			}
 		case "programme":
 			var p xtvProgramme
 			if err := dec.DecodeElement(&p, &se); err != nil {
 				return nil, err
 			}
-			if _, aliased := g.alias[normalizeName(p.Channel)]; !aliased {
+			if _, aliased := g.alias[norm(p.Channel)]; !aliased {
 				continue
 			}
 			key := "#id:" + p.Channel
@@ -212,23 +231,34 @@ func ParseXMLTV(r io.Reader, keepFn func(normName string) bool) (*Guide, error) 
 // Italia 2 HD", "RaiRadio2" vs "Rai Radio 2 Visual HD"). Minimum 4
 // chars on the alias to avoid degenerate matches.
 func (g *Guide) match(name string) string {
+	g.resolveMu.RLock()
+	cached, ok := g.resolved[name]
+	g.resolveMu.RUnlock()
+	if ok {
+		return cached
+	}
 	n := normalizeName(name)
+	key := ""
 	if k, ok := g.alias[n]; ok {
-		return k
-	}
-	best := ""
-	for a := range g.alias {
-		if len(a) < 4 || len(a) <= len(best) {
-			continue
+		key = k
+	} else {
+		best := ""
+		for a := range g.alias {
+			if len(a) < 4 || len(a) <= len(best) {
+				continue
+			}
+			if strings.HasPrefix(n, a) || strings.HasSuffix(n, a) {
+				best = a
+			}
 		}
-		if strings.HasPrefix(n, a) || strings.HasSuffix(n, a) {
-			best = a
+		if best != "" {
+			key = g.alias[best]
 		}
 	}
-	if best == "" {
-		return ""
-	}
-	return g.alias[best]
+	g.resolveMu.Lock()
+	g.resolved[name] = key
+	g.resolveMu.Unlock()
+	return key
 }
 
 // NowNext — event covering t and the following one for a channel

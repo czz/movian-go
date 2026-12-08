@@ -408,10 +408,17 @@ func glwRendererTesselate(gr *glwRenderer, root *glwRoot, rc *glwRctx, grc *glwR
 
 	size := root.grVtmpCur * vertexSize
 
-	if root.grVtmpCur != int(grc.grcNumVertices) {
-		grc.grcNumVertices = uint16(root.grVtmpCur)
+	// C reallocated the cache buffer on every size change; sizing it
+	// once at the high-water mark and reslicing avoids a fresh heap
+	// allocation per frame whenever the vertex count fluctuates (any
+	// clock/progress animation does). Consumers receive the vertex
+	// count separately, so the extra capacity is invisible to them.
+	if cap(grc.grcVertices) < size {
 		grc.grcVertices = make([]float32, size)
+	} else {
+		grc.grcVertices = grc.grcVertices[:size]
 	}
+	grc.grcNumVertices = uint16(root.grVtmpCur)
 	if size > 0 {
 		copy(grc.grcVertices, root.grVtmpBuffer[:size])
 	}

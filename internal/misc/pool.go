@@ -140,6 +140,14 @@ func (p *Pool) PoolGet() unsafe.Pointer {
 // C: void pool_put(pool_t *p, void *ptr)  (pool.c:270+)
 func (p *Pool) PoolPut(ptr unsafe.Pointer) {
 	pi := (*poolItem)(ptr)
+	// In C a free item's stale payload is harmless. Here the arena is
+	// scanned by the Go GC precisely so live pooled items can keep their
+	// referents alive; unless the whole slot is cleared, every free item
+	// keeps its last prop/string/token references reachable forever.
+	b := unsafe.Slice((*byte)(unsafe.Pointer(pi)), p.pItemSize)
+	for i := range b {
+		b[i] = 0
+	}
 	pi.link = p.pItem
 	p.pItem = pi
 	p.pNumOut--

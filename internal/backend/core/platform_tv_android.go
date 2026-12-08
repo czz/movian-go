@@ -525,7 +525,9 @@ func (bs *BackendSystem) tvGuidePage(propRoot *propcore.Prop,
 	gridslotsProp := pm.CreateEx(model, "gridslots", nil, false, false)
 	gridspanProp := pm.CreateEx(model, "gridspan", nil, false, false)
 	nowoffProp := pm.CreateEx(model, "nowoff", nil, false, false)
+	nowunixProp := pm.CreateEx(model, "nowunix", nil, false, false)
 	pm.SetIntEx(gridspanProp, nil, tvGridSpan/60)
+	pm.SetIntEx(nowunixProp, nil, int(time.Now().Unix()))
 
 	// Tuned-channel state for the info card and the player bar.
 	// zapurl is not a playable widget source here (the TvView renders
@@ -561,17 +563,19 @@ func (bs *BackendSystem) tvGuidePage(propRoot *propcore.Prop,
 	subTracksProp := pm.CreateEx(model, "subTracks", nil, false, false)
 
 	// Channel rows — each carries the metadata the grid binds:
-	// xidx/num/title/icon plus the events triple and the gridcells
-	// container filled below.
+	// xidx/num/title plus the gridcells container filled below. The
+	// canonical metadata.events list is deliberately not materialized:
+	// the unified guide reads only the clipped grid cells and the
+	// tuned channel's now/next scalars, and a 24h event tree for every
+	// channel costs tens of megabytes of prop nodes on large lineups.
 	nodesProp := pm.CreateEx(model, "nodes", nil, false, false)
 	type chRow struct {
-		ch                    tvChannel
-		xidx                  int
-		gridcells             *propcore.Prop
-		sig                   string
-		evList, evCur, evNext *propcore.Prop
-		winStart, winStop     *propcore.Prop
-		winTitle, winDesc     *propcore.Prop
+		ch                tvChannel
+		xidx              int
+		gridcells         *propcore.Prop
+		sig               string
+		winStart, winStop *propcore.Prop
+		winTitle, winDesc *propcore.Prop
 	}
 	rows := make([]chRow, len(chans))
 	for i, ch := range chans {
@@ -587,10 +591,6 @@ func (bs *BackendSystem) tvGuidePage(propRoot *propcore.Prop,
 			nil, num, propcore.StringUTF8)
 		pm.SetStringEx(pm.CreateEx(im, "title", nil, false, false),
 			nil, ch.Name, propcore.StringUTF8)
-		e := pm.CreateEx(im, "events", nil, false, false)
-		rows[i].evList = pm.CreateEx(e, "list", nil, false, false)
-		rows[i].evCur = pm.CreateEx(e, "current", nil, false, false)
-		rows[i].evNext = pm.CreateEx(e, "next", nil, false, false)
 		rows[i].gridcells = pm.CreateEx(im, "gridcells", nil,
 			false, false)
 		rows[i].winStart = pm.CreateEx(im, "winstart", nil,
@@ -663,8 +663,8 @@ func (bs *BackendSystem) tvGuidePage(propRoot *propcore.Prop,
 		return evs
 	}
 
-	// fillGrid — rebuild ruler + per-channel gridcells and events,
-	// skipping channels whose rendered state is unchanged. The
+	// fillGrid — rebuild ruler + per-channel gridcells, skipping
+	// channels whose rendered state is unchanged. The
 	// signature must include the window start: at half-hour
 	// boundaries the grid shifts even when the schedule does not.
 	// gridShift — manual horizontal scroll of the guide window in
@@ -675,6 +675,7 @@ func (bs *BackendSystem) tvGuidePage(propRoot *propcore.Prop,
 	var fillGrid func(native map[int64][]epg.Event, g *epg.Guide)
 	fillGrid = func(native map[int64][]epg.Event, g *epg.Guide) {
 		now := time.Now()
+		pm.SetIntEx(nowunixProp, nil, int(now.Unix()))
 		w0, _ := tvGridWindow(now)
 		w0 += gridShift.Load() * 60
 		pm.SetIntEx(nowoffProp, nil,
@@ -703,8 +704,6 @@ func (bs *BackendSystem) tvGuidePage(propRoot *propcore.Prop,
 				continue
 			}
 			rows[i].sig = sig
-			tvSetEvents(pm, rows[i].evList, rows[i].evCur,
-				rows[i].evNext, evs, now)
 			pm.DestroyChilds(rows[i].gridcells)
 			cells := tvGridCells(evs, now, gridShift.Load())
 			first := -1
@@ -1107,6 +1106,15 @@ func (bs *BackendSystem) tvGuidePage(propRoot *propcore.Prop,
 		lastNative, lastGuide = native, g
 		fillGrid(native, g)
 	}
+	// Minute ticks must advance the rolling window and programme
+	// progress, but that does not require dumping and unmarshalling the
+	// provider's whole programme table every time. Use the cached
+	// schedule here; refreshEPG re-reads the provider on a slower clock.
+	refreshEPGCache := func() {
+		epgMu.Lock()
+		defer epgMu.Unlock()
+		fillGrid(lastNative, lastGuide)
+	}
 	// gridShiftBy — cheap window re-render on left/right scroll:
 	// reuses the last fetched schedule instead of re-querying the
 	// provider on every key repeat.
@@ -1172,6 +1180,7 @@ func (bs *BackendSystem) tvGuidePage(propRoot *propcore.Prop,
 	// after each tune; re-read the schedule every minute.
 	done := make(chan struct{})
 	var epgTicks int32
+	var nativeEPGTicks int32
 	go func() {
 		for {
 			select {
@@ -1186,7 +1195,12 @@ func (bs *BackendSystem) tvGuidePage(propRoot *propcore.Prop,
 				}
 				if atomic.AddInt32(&epgTicks, 1) >= 60 {
 					atomic.StoreInt32(&epgTicks, 0)
-					refreshEPG()
+					if atomic.AddInt32(&nativeEPGTicks, 1) >= 15 {
+						atomic.StoreInt32(&nativeEPGTicks, 0)
+						refreshEPG()
+					} else {
+						refreshEPGCache()
+					}
 				}
 			}
 		}
