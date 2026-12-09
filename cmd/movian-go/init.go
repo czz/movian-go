@@ -1,6 +1,9 @@
 package main
 
 import (
+	"os"
+	"runtime"
+
 	"github.com/czz/movian-go/internal/gconf"
 
 	"github.com/czz/movian-go/internal/api/mgpp"
@@ -135,6 +138,8 @@ func videoPlaybackInfoInvoke(op video.VPIOp, vpi *htsmsg.HTSMsg,
 // Soft steps (db, blobcache, media, etc.) log a warning and continue.
 // On critical failure, cleanupOnFail rolls back already-initialized subsystems.
 func newAppContext(gc *gconf.T) *appContext {
+	provisionFontconfigCacheHome(gc)
+
 	ctx := &appContext{gconf: gc}
 	var cleanupFns []func()
 	bootstrapPhase(ctx, gc)
@@ -151,7 +156,33 @@ func newAppContext(gc *gconf.T) *appContext {
 	wireMedia(ctx)
 	wireUI(ctx, cleanupOnFail)
 	wireNetwork(ctx, gc)
+
 	return ctx
+}
+
+// provisionFontconfigCacheHome — fontconfig (the wasm build in
+// internal/ftwasm, the only text backend on every platform) needs a
+// writable cache home: without one, the scan of the system font
+// directories (~170 faces at wasm speed on Android) reruns at every
+// cold start — on the render thread, freezing the UI for seconds the
+// first time a glyph outside the bundled fonts is drawn (e.g. the
+// native names on the Languages settings page). The wasi environ is
+// a snapshot of os.Environ() taken at module creation, which is lazy,
+// so provisioning here — before any freetype use — is early enough.
+//
+// Desktop Linux is deliberately untouched: HOME is always set there
+// and the default ~/.cache/fontconfig already works (and is shared
+// with the system). Android is provisioned unconditionally because
+// HOME, when present at all, is not a usable cache location; other
+// platforms only when neither variable exists.
+func provisionFontconfigCacheHome(gc *gconf.T) {
+	if os.Getenv("XDG_CACHE_HOME") != "" || gc.CachePath == "" {
+		return
+	}
+	if runtime.GOOS != "android" && os.Getenv("HOME") != "" {
+		return
+	}
+	os.Setenv("XDG_CACHE_HOME", gc.CachePath)
 }
 
 // pluginSearchAdapter adapts *plugins.PluginManager to the
