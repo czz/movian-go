@@ -123,6 +123,7 @@ import (
 	"runtime/cgo"
 	"sync"
 	"sync/atomic"
+	"time"
 	"unsafe"
 
 	"github.com/czz/movian-go/internal/arch"
@@ -209,6 +210,7 @@ var (
 	permissionMutex   sync.Mutex      // C: permission_mutex
 	permissionCond    = sync.NewCond(&permissionMutex)
 	permissionState   = permissionStateNone
+	permissionGen     int
 )
 
 // jniEnv — C: attach_current_thread() + env. arch.JNIEnv() returns
@@ -248,8 +250,27 @@ func androidGetPermission(permission string, interactive bool) int {
 		return 0
 	}
 	permissionState = permissionStateWaiting
+	permissionGen++
+	gen := permissionGen
 
 	C.ml_jni_vrp_ask_permission(env, permissionGlwRoot.vrp, jstr)
+
+	// Watchdog: on firmwares whose runtime-permission dialog never
+	// surfaces (no answer ever reaches CorePermissionResult) the wait
+	// below would block the caller forever — the whole page loading
+	// thread stays frozen and the UI dies half-built. Bound the wait
+	// and fail the request instead; the next attempt re-asks. The
+	// generation counter keeps a stale watchdog from firing into a
+	// later, unrelated request.
+	time.AfterFunc(30*time.Second, func() {
+		permissionMutex.Lock()
+		if permissionState == permissionStateWaiting &&
+			permissionGen == gen {
+			permissionState = permissionStateDenied
+			permissionCond.Broadcast()
+		}
+		permissionMutex.Unlock()
+	})
 
 	for permissionState == permissionStateWaiting {
 		permissionCond.Wait()

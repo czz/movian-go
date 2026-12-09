@@ -576,12 +576,33 @@ public class GLWActivity extends Activity implements VideoRendererProvider {
     public void onRequestPermissionsResult(int requestCode,
                                            String permissions[],
                                            int[] grantResults) {
-        if (requestCode != 1 || !CoreBoot.isReady())
+        if (requestCode != 1)
             return;
         // grantResults is empty when the request is cancelled — indexing
         // it would throw and leave the native wait blocked forever.
-        Core.permissionResult(grantResults.length > 0 &&
-                              grantResults[0] == PackageManager.PERMISSION_GRANTED);
+        final boolean granted = grantResults.length > 0 &&
+                grantResults[0] == PackageManager.PERMISSION_GRANTED;
+        deliverPermissionResult(granted, 0);
+    }
+
+    // deliverPermissionResult — the user can answer the dialog before
+    // the native core has finished booting; dropping the result in
+    // that case leaves the native permission wait blocked forever (and
+    // with it every later permission request). Retry delivery until
+    // the core is up.
+    private void deliverPermissionResult(final boolean granted,
+                                         final int attempt) {
+        if (CoreBoot.isReady()) {
+            Core.permissionResult(granted);
+            return;
+        }
+        if (attempt >= 200)
+            return;
+        new Handler().postDelayed(new Runnable() {
+                public void run() {
+                    deliverPermissionResult(granted, attempt + 1);
+                }
+            }, 250);
     }
 
     public String getRealPathFromUri(final Uri uri) {
