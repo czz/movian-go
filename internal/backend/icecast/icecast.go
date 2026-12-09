@@ -530,13 +530,7 @@ func eventData(me *mediacore.MediaEvent) *event.Event {
 	if me == nil {
 		return nil
 	}
-	if ev, ok := me.Data.(interface{ AsEvent() *event.Event }); ok {
-		return ev.AsEvent()
-	}
-	if ev, ok := me.Data.(*event.Event); ok {
-		return ev
-	}
-	return nil
+	return event.BaseEvent(me.Data)
 }
 
 // eventIsType — C: event_is_type.

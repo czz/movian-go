@@ -1232,8 +1232,8 @@ func (bs *BackendSystem) tvGuidePage(propRoot *propcore.Prop,
 		if et != propcore.EventExtEvent || len(args) == 0 {
 			return
 		}
-		e, ok := args[0].(*event.Event)
-		if !ok {
+		e := event.BaseEvent(args[0])
+		if e == nil {
 			return
 		}
 		switch {
