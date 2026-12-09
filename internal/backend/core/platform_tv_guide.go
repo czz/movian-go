@@ -436,7 +436,13 @@ type tvGrid struct {
 
 	shift atomic.Int64
 
-	epgMu      sync.Mutex
+	// fetchMu serializes the slow provider reads only; renderMu
+	// covers the cache swap plus the prop-tree redraw. The split is
+	// what keeps grid scrolling responsive: a left/right key repeat
+	// never waits for a multi-second XMLTV dump of a large lineup,
+	// only for the redraw already in flight.
+	fetchMu    sync.Mutex
+	renderMu   sync.Mutex
 	lastNative map[int64][]epg.Event
 	lastGuide  *epg.Guide
 }
@@ -599,12 +605,21 @@ func (g *tvGrid) fill(native map[int64][]epg.Event, gd *epg.Guide) {
 	}
 }
 
-// refreshEPG — re-read the provider schedule and redraw.
+// refreshEPG — re-read the provider schedule and redraw. The fetch
+// runs outside the render lock on purpose: it is the slow part
+// (provider dump + XMLTV download) and must not block scrolling.
 func (g *tvGrid) refreshEPG(chans []tvChannel, onGuide func(*epg.Guide)) {
-	g.epgMu.Lock()
-	defer g.epgMu.Unlock()
+	// fetchMu is held across the render too: not to block scrolling
+	// (it never takes fetchMu) but to keep concurrent refreshes fully
+	// ordered — otherwise a slow fetch finishing late could overwrite
+	// a newer schedule with a stale one.
+	g.fetchMu.Lock()
+	defer g.fetchMu.Unlock()
 	native := g.bs.tvLoadNativeEPG()
 	gd := g.bs.tvGuideGet(chans, onGuide)
+
+	g.renderMu.Lock()
+	defer g.renderMu.Unlock()
 	g.lastNative, g.lastGuide = native, gd
 	g.fill(native, gd)
 }
@@ -615,8 +630,8 @@ func (g *tvGrid) refreshEPG(chans []tvChannel, onGuide func(*epg.Guide)) {
 // Use the cached schedule here; refreshEPG re-reads the provider
 // on a slower clock.
 func (g *tvGrid) refreshCache() {
-	g.epgMu.Lock()
-	defer g.epgMu.Unlock()
+	g.renderMu.Lock()
+	defer g.renderMu.Unlock()
 	g.fill(g.lastNative, g.lastGuide)
 }
 
@@ -624,8 +639,8 @@ func (g *tvGrid) refreshCache() {
 // last fetched schedule instead of re-querying the provider on every
 // key repeat.
 func (g *tvGrid) shiftBy(d int64) {
-	g.epgMu.Lock()
-	defer g.epgMu.Unlock()
+	g.renderMu.Lock()
+	defer g.renderMu.Unlock()
 	v := g.shift.Load() + d
 	if v < 0 {
 		v = 0
