@@ -61,6 +61,21 @@ func (bs *BackendSystem) registerPlatformBackends() {
 			return fmt.Errorf("apps: backend cannot handle non-prop page")
 		}
 
+		// "apps:<pkg>" — launch URL: these are what app items and their
+		// bookmarks carry. Launch the package and self-close, exactly
+		// like androidsettings: above — the launched app is now in the
+		// foreground and there is nothing to show here.
+		if pkg := strings.TrimPrefix(url0, "apps:"); pkg != "" {
+			bs.traceSystem.Trace(trace.TRACE_DEBUG, "APPS",
+				"openurl %s -> launch %s", url0, pkg)
+			arch.AndroidAppLaunch(pkg)
+			pm := bs.propManager
+			pm.SetIntEx(
+				pm.CreateEx(propRoot, "close", nil, false, false),
+				nil, 1)
+			return nil
+		}
+
 		pm := bs.propManager
 		model := pm.CreateEx(propRoot, "model", nil, false, false)
 		pm.SetStringEx(pm.CreateEx(model, "type", nil, false, false),
@@ -95,6 +110,11 @@ func (bs *BackendSystem) registerPlatformBackends() {
 			item := pm.CreateEx(nil, "", nil, false, false)
 			pm.SetStringEx(pm.CreateEx(item, "type", nil, false, false),
 				nil, "androidapp", propcore.StringUTF8)
+			// url: makes the item bookmarkable — the ctxmenu bookmark
+			// action and navigator both key off this prop, and opening
+			// "apps:<pkg>" hits the launch branch above.
+			pm.SetStringEx(pm.CreateEx(item, "url", nil, false, false),
+				nil, "apps:"+a.Pkg, propcore.StringUTF8)
 			im := pm.CreateEx(item, "metadata", nil, false, false)
 			pm.SetStringEx(pm.CreateEx(im, "title", nil, false, false),
 				nil, a.Label, propcore.StringUTF8)

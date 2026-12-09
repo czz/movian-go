@@ -9,6 +9,7 @@ widget(container_y, {
 
   focusable: true;
   onEvent(activate, deliverEvent($self.eventSink));
+  onEvent(itemMenu, eventWithProp(defaultInfo, $self));
 
   widget(container_z, {
 
