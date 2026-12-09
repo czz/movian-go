@@ -28,6 +28,12 @@
 
 delta($ui.fullwindow, isVisible());
 
+// The top-right digit-zap box replaces the system clock area, and
+// the info card already carries programme times — hide the global
+// clock while Live TV is the visible page, honoring the same
+// user setting the video page does.
+delta($ui.hideClock, isVisible() && !$core.clock.showDuringVideo);
+
 // Initial state bound to zapurl: nothing tuned -> grid open (there
 // is nothing to watch); tuned channel (startup resumes the last
 // watched one) -> watching with info card. The binding re-evaluates
