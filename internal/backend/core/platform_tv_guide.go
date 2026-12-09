@@ -353,16 +353,18 @@ func (m *tvMediaInfo) setChannel(ch tvChannel) {
 
 // tvTimeshift — timeshift window state: the provider start/current
 // cursors in milliseconds, the derived position, and the OSD props
-// they mirror into. start/cur/posMs are accessed atomically.
+// they mirror into. start/cur/posMs are typed atomics: the ticker
+// goroutine writes them while the eventsink reads them, and on
+// 32-bit ARM a plain int64 in a struct has no alignment guarantee.
 type tvTimeshift struct {
 	pm   *propcore.PropManager
 	posP *propcore.Prop
 	bufP *propcore.Prop
 	txtP *propcore.Prop
 
-	start int64
-	cur   int64
-	posMs int64
+	start atomic.Int64
+	cur   atomic.Int64
+	posMs atomic.Int64
 }
 
 func (t *tvTimeshift) poll() {
@@ -375,8 +377,8 @@ func (t *tvTimeshift) poll() {
 	if n, _ := fmt.Sscanf(s, "%d;%d", &st, &cu); n != 2 {
 		return
 	}
-	atomic.StoreInt64(&t.start, st)
-	atomic.StoreInt64(&t.cur, cu)
+	t.start.Store(st)
+	t.cur.Store(cu)
 	now := time.Now().UnixMilli()
 	behind := now - cu
 	if behind < 0 {
@@ -390,7 +392,7 @@ func (t *tvTimeshift) poll() {
 	if win < buf {
 		win = buf
 	}
-	atomic.StoreInt64(&t.posMs, buf)
+	t.posMs.Store(buf)
 	pm.SetFloatEx(t.posP, nil, float32(buf)/1000)
 	pm.SetFloatEx(t.bufP, nil, float32(win)/1000)
 	if behind < 3000 {

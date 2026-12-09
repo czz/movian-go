@@ -614,7 +614,7 @@ func (bs *BackendSystem) tvGuidePage(propRoot *propcore.Prop,
 		pm.SetStringEx(numinputProp, nil, s, propcore.StringUTF8)
 	}
 
-	var trackTicks int32
+	var trackTicks atomic.Int32
 	var refreshEPG func()
 
 	tuneIdx := func(i int) {
@@ -642,7 +642,7 @@ func (bs *BackendSystem) tvGuidePage(propRoot *propcore.Prop,
 		arch.AndroidTvSetVideoRect(0, 0, 0, 0)
 		tvTunedKey = "" // force — dedup is for repeated identical zaps
 		bs.tvTuneChannel(ch)
-		atomic.StoreInt32(&trackTicks, 0)
+		trackTicks.Store(0)
 		paused.Store(false)
 		pm.SetIntEx(pausedProp, nil, 0)
 		refreshEPG()
@@ -699,8 +699,8 @@ func (bs *BackendSystem) tvGuidePage(propRoot *propcore.Prop,
 	// Poll timeshift once a second; refresh tracks in the seconds
 	// after each tune; re-read the schedule every minute.
 	done := make(chan struct{})
-	var epgTicks int32
-	var nativeEPGTicks int32
+	var epgTicks atomic.Int32
+	var nativeEPGTicks atomic.Int32
 	go func() {
 		for {
 			select {
@@ -710,13 +710,13 @@ func (bs *BackendSystem) tvGuidePage(propRoot *propcore.Prop,
 				if int(cur.Load()) >= 0 {
 					ts.poll()
 				}
-				if atomic.AddInt32(&trackTicks, 1) <= 15 {
+				if trackTicks.Add(1) <= 15 {
 					trk.refresh()
 				}
-				if atomic.AddInt32(&epgTicks, 1) >= 60 {
-					atomic.StoreInt32(&epgTicks, 0)
-					if atomic.AddInt32(&nativeEPGTicks, 1) >= 15 {
-						atomic.StoreInt32(&nativeEPGTicks, 0)
+				if epgTicks.Add(1) >= 60 {
+					epgTicks.Store(0)
+					if nativeEPGTicks.Add(1) >= 15 {
+						nativeEPGTicks.Store(0)
 						refreshEPG()
 					} else {
 						grid.refreshCache()
@@ -736,11 +736,11 @@ func (bs *BackendSystem) tvGuidePage(propRoot *propcore.Prop,
 			return
 		}
 		ms := int64(v * 1000)
-		diff := ms - atomic.LoadInt64(&ts.posMs)
+		diff := ms - ts.posMs.Load()
 		if diff < 0 {
 			diff = -diff
 		}
-		start := atomic.LoadInt64(&ts.start)
+		start := ts.start.Load()
 		if diff <= 1500 || start <= 0 {
 			return
 		}
@@ -787,8 +787,7 @@ func (bs *BackendSystem) tvGuidePage(propRoot *propcore.Prop,
 			arch.AndroidTvPause(p)
 		case e.IsAction(event.ACTION_SEEK_BACKWARD):
 			ts.poll()
-			start, cu := atomic.LoadInt64(&ts.start),
-				atomic.LoadInt64(&ts.cur)
+			start, cu := ts.start.Load(), ts.cur.Load()
 			if cu-start > 5000 {
 				t := cu - 30000
 				if t < start {
@@ -798,7 +797,7 @@ func (bs *BackendSystem) tvGuidePage(propRoot *propcore.Prop,
 			}
 		case e.IsAction(event.ACTION_SEEK_FORWARD):
 			ts.poll()
-			t := atomic.LoadInt64(&ts.cur) + 30000
+			t := ts.cur.Load() + 30000
 			if now := time.Now().UnixMilli(); t > now {
 				t = now
 			}
