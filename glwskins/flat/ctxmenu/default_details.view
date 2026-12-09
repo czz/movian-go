@@ -31,7 +31,22 @@ widget(popup, {
   .screenPositionY ?=  $clone.popupScreenY;
 
   clickable: true;
+  // See home_details.view: without a focusable widget in an empty
+  // menu focus dies and key events stop reaching the page.
+  focusable: true;
   onEvent(click, {
+    $clone.itemMenu = void;
+  }, true, true, true);
+
+  // Key events never reach the page root while this popup is open —
+  // they are routed here, where only clicks were handled: on a TV
+  // (no pointer) a menu with no activable entries could never be
+  // dismissed. Consume back/cancel as close, same as the click.
+  onEvent(back, {
+    $clone.itemMenu = void;
+  }, true, true, true);
+
+  onEvent(cancel, {
     $clone.itemMenu = void;
   }, true, true, true);
 

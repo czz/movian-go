@@ -32,7 +32,25 @@ widget(popup, {
   .screenPositionY ?=  $clone.popupScreenY;
 
   clickable: true;
+  // Menus with entries close on back because focus moves into the
+  // popup when it appears. An empty menu had no focusable widget at
+  // all, focus died with it, and key events stopped reaching the page
+  // — the user was trapped. Being focusable, the popup itself keeps a
+  // focus target alive even when empty.
+  focusable: true;
   onEvent(click, {
+    $clone.itemMenu = void;
+  }, true, true, true);
+
+  // Key events never reach the page root while this popup is open —
+  // they are routed here, where only clicks were handled: on a TV
+  // (no pointer) a menu with no activable entries could never be
+  // dismissed. Consume back/cancel as close, same as the click.
+  onEvent(back, {
+    $clone.itemMenu = void;
+  }, true, true, true);
+
+  onEvent(cancel, {
     $clone.itemMenu = void;
   }, true, true, true);
 
