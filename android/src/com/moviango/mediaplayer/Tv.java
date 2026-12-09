@@ -3,6 +3,7 @@ package com.moviango.mediaplayer;
 import android.content.Context;
 import android.content.Intent;
 import android.database.Cursor;
+import android.media.AudioManager;
 import android.media.tv.TvContract;
 import android.media.tv.TvInputInfo;
 import android.media.tv.TvInputManager;
@@ -294,6 +295,30 @@ public class Tv {
             }
         });
         return "1".equals(s) ? 1 : 0;
+    }
+
+    // ---- system volume bridge -----------------------------------------
+    // TIF playback renders audio outside Movian's mixer, so while a TV
+    // page owns playback the master-volume OSD drives STREAM_MUSIC.
+
+    private static AudioManager audioManager() {
+        if (ctx == null)
+            return null;
+        return (AudioManager) ctx.getSystemService(Context.AUDIO_SERVICE);
+    }
+
+    public static void volumeAdjust(int direction) {
+        AudioManager am = audioManager();
+        if (am != null)
+            am.adjustStreamVolume(AudioManager.STREAM_MUSIC, direction, 0);
+    }
+
+    public static void volumeMute(int on) {
+        AudioManager am = audioManager();
+        if (am != null)
+            am.adjustStreamVolume(AudioManager.STREAM_MUSIC,
+                on != 0 ? AudioManager.ADJUST_MUTE : AudioManager.ADJUST_UNMUTE,
+                0);
     }
 
     // ---- playback controls — forwarded to the TvView in GLWActivity ----

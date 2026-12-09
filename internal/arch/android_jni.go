@@ -1014,6 +1014,17 @@ func AndroidTvSetup(inputID string) bool {
 	return C.ml_jni_call_static_bool_str(env, cls, mid, jid) != 0
 }
 
+// AndroidTvVolumeAdjust — Tv.volumeAdjust(direction): move the Android
+// STREAM_MUSIC index one step while TIF playback owns the audio path.
+func AndroidTvVolumeAdjust(direction int) {
+	tvCallVoidInt("volumeAdjust", "(I)V", int32(direction))
+}
+
+// AndroidTvVolumeMute — Tv.volumeMute(on): mute/unmute STREAM_MUSIC.
+func AndroidTvVolumeMute(on bool) {
+	tvCallVoidInt("volumeMute", "(I)V", boolToInt32(on))
+}
+
 // AndroidTvPause — Tv.pause(paused): timeshift pause/resume.
 func AndroidTvPause(paused bool) {
 	tvCallVoidInt("pause", "(Z)V", boolToInt32(paused))

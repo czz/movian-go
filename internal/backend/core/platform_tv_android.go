@@ -747,6 +747,43 @@ func (bs *BackendSystem) tvGuidePage(propRoot *propcore.Prop,
 		arch.AndroidTvSeekTo(start + ms)
 	}, nil, propcore.SubNoInitialUpdate)
 
+	// TIF audio is rendered by the TV input session and bypasses
+	// Movian's PCM mixer. Keep the canonical mastervolume UI, but while
+	// this page exists translate its deltas into STREAM_MUSIC steps.
+	var volumeSub, muteSub *propcore.Subscription
+	if global := pm.GetGlobal(); global != nil {
+		if audio := pm.Find(global, "audio"); audio != nil {
+			if mv := pm.Find(audio, "mastervolume"); mv != nil {
+				lastVolume := pm.GetFloat(mv, 0)
+				volumeSub = mv.Subscribe(func(o any, et propcore.EventType, args ...any) {
+					if et != propcore.EventSetFloat || len(args) == 0 {
+						return
+					}
+					v, ok := args[0].(float32)
+					if !ok {
+						return
+					}
+					delta := v - lastVolume
+					lastVolume = v
+					switch {
+					case delta > 0:
+						arch.AndroidTvVolumeAdjust(1)
+					case delta < 0:
+						arch.AndroidTvVolumeAdjust(-1)
+					}
+				}, nil, propcore.SubNoInitialUpdate)
+			}
+			if mm := pm.Find(audio, "mastermute"); mm != nil {
+				muteSub = mm.Subscribe(func(o any, et propcore.EventType, args ...any) {
+					v, deliver := propcore.TrampolineInt(et, args, true)
+					if deliver {
+						arch.AndroidTvVolumeMute(v != 0)
+					}
+				}, nil, propcore.SubNoInitialUpdate)
+			}
+		}
+	}
+
 	es := pm.CreateEx(model, "eventSink", nil, false, false)
 	es.Subscribe(func(o any, et propcore.EventType, args ...any) {
 		if et != propcore.EventExtEvent || len(args) == 0 {
@@ -860,6 +897,12 @@ func (bs *BackendSystem) tvGuidePage(propRoot *propcore.Prop,
 	propRoot.Subscribe(func(o any, et propcore.EventType, args ...any) {
 		if et == propcore.EventDestroyed {
 			close(done)
+			if volumeSub != nil {
+				volumeSub.Unsubscribe()
+			}
+			if muteSub != nil {
+				muteSub.Unsubscribe()
+			}
 			zap.mu.Lock()
 			zap.clearLocked()
 			zap.mu.Unlock()
