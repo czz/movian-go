@@ -96,18 +96,10 @@ func Java_com_moviango_mediaplayer_Core_coreInit(
 		return
 	}
 
-	// Android TV boxes are memory-constrained (1 GiB total on the
-	// TIM Box) and this UI churns gigabytes of small allocations per
-	// hour of grid navigation. With the default GOGC=100 the runtime
-	// lets the heap double before collecting and the scavenger returns
-	// pages lazily, so PSS balloons past 400 MB in minutes and the
-	// kernel low-memory killer reaps the app even though the live heap
-	// stays flat (~90 MiB, verified on-device). Collect eagerly and
-	// cap the runtime footprint with generous headroom over the live
-	// working set; measured effect: steady-state PSS stays ~60-150 MB
-	// under continuous EPG navigation instead of growing unboundedly.
-	debug.SetGCPercent(30)
-	debug.SetMemoryLimit(320 << 20)
+	// Scale GC aggressiveness to the device's RAM — Android TV boxes
+	// are memory-constrained (1 GiB total on the TIM Box) and this UI
+	// churns gigabytes of small allocations per hour of navigation.
+	arch.AutoTuneGC()
 
 	c := C.ml_jni_find_class(env, C.CString("com/moviango/mediaplayer/Core"))
 	arch.STCore = unsafe.Pointer(C.ml_jni_new_global_ref(env, C.jobject(c)))
@@ -343,6 +335,21 @@ func Java_com_moviango_mediaplayer_Core_networkStatusChanged(
 	env *C.JNIEnv, obj C.jobject) {
 	// C: asyncio_trig_network_change() (android.c:387-391)
 	androidCtx.asyncIO.TrigNetworkChange()
+}
+
+//export Java_com_moviango_mediaplayer_Core_trimMemory
+func Java_com_moviango_mediaplayer_Core_trimMemory(
+	env *C.JNIEnv, obj C.jobject, level C.jint) {
+
+	// Android's onTrimMemory means the system as a whole is low on
+	// RAM — the one piece of information userspace cannot measure by
+	// itself. The right response is to hand back everything we do not
+	// strictly need right now: a full GC plus immediate return of free
+	// spans to the kernel. Costly but rare, and strictly better than
+	// being the process the low-memory killer picks.
+	// Async: onTrimMemory arrives on the UI thread, and a full GC plus
+	// page scavenging would visibly stall rendering.
+	go debug.FreeOSMemory()
 }
 
 //export Java_com_moviango_mediaplayer_Core_permissionResult

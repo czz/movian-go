@@ -181,6 +181,20 @@ public class GLWActivity extends Activity implements VideoRendererProvider {
         super.onDestroy();
     }
 
+    @Override
+    public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        // The OS knows how scarce RAM is right now; we don't. Mild
+        // foreground hints (RUNNING_MODERATE/LOW) are routine, but
+        // RUNNING_CRITICAL and every background level mean real
+        // pressure: hand back everything releasable before the
+        // low-memory killer starts picking processes.
+        if(level >= TRIM_MEMORY_RUNNING_CRITICAL) {
+            Log.d("Movian", "onTrimMemory level=" + level + ", releasing memory");
+            Core.trimMemory(level);
+        }
+    }
+
     // ---- TIF playback (Tv.* statics dispatch onto the UI thread) ----
     // The TvView renders on the normal media surface layer — under the
     // translucent media-overlay GLSurfaceView, like VideoRenderer — so

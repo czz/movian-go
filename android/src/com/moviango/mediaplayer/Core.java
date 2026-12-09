@@ -71,6 +71,12 @@ public class Core {
 
     public static native void permissionResult(boolean ok);
 
+    // System-wide memory pressure signal from Activity.onTrimMemory:
+    // level is one of the ComponentCallbacks2 TRIM_MEMORY_* constants.
+    // The Go side responds with a full GC plus immediate return of
+    // free pages to the kernel.
+    public static native void trimMemory(int level);
+
     // System-IME OSK callbacks: seq matches the openOsk request.
     // oskText = live echo of the current input; oskResult = final
     // outcome (text == null means cancelled).

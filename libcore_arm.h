@@ -120,6 +120,7 @@ extern jint JNI_OnLoad(JavaVM* vm, void* reserved);
 extern void Java_com_moviango_mediaplayer_Core_coreInit(JNIEnv* env, jobject obj, jstring jSettings, jstring jCachedir, jstring jSdcard, jstring jAndroidID, jint time24hrs, jstring jMusic, jstring jPictures, jstring jMovies, jint audioSampleRate, jint audioFramesPerBuffer);
 extern void Java_com_moviango_mediaplayer_Core_openUri(JNIEnv* env, jobject obj, jstring jURI);
 extern void Java_com_moviango_mediaplayer_Core_networkStatusChanged(JNIEnv* env, jobject obj);
+extern void Java_com_moviango_mediaplayer_Core_trimMemory(JNIEnv* env, jobject obj, jint level);
 extern void Java_com_moviango_mediaplayer_Core_permissionResult(JNIEnv* env, jobject obj, jboolean ok);
 extern void Java_com_moviango_mediaplayer_Core_oskResult(JNIEnv* env, jobject obj, jint seq, jstring text);
 extern void Java_com_moviango_mediaplayer_Core_oskText(JNIEnv* env, jobject obj, jint seq, jstring text);

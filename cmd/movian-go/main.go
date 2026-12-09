@@ -41,6 +41,10 @@ func main() {
 	// space and would crash under it.
 	gc.OSInfo = arch.GetOSInfo()
 
+	// Scale GC aggressiveness to the machine's RAM. No-op where memory
+	// is abundant, so desktop builds behave exactly as before.
+	arch.AutoTuneGC()
+
 	// C: posix_init tail — if(gconf.trace_to_syslog) openlog(APPNAME,...)
 	if gc.Syslog {
 		arch.OpenSyslog("MovianGo")
