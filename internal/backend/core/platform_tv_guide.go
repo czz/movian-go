@@ -256,3 +256,95 @@ func (t *tvTracks) selectTrack(typ int, id string) {
 	}
 	t.rebuildNodes()
 }
+
+// tvMediaInfo — the media-info tree the OSD reads while a channel
+// plays (TvView bypasses the media pipeline, so the guide populates
+// it itself). nil props mean the media tree does not exist on this
+// build; every writer tolerates that.
+type tvMediaInfo struct {
+	pm     *propcore.PropManager
+	url    *propcore.Prop
+	format *propcore.Prop
+	vcodec *propcore.Prop
+	fps    *propcore.Prop
+	acodec *propcore.Prop
+	info   *propcore.Prop
+}
+
+// tvGuideMediaInfo — same TvTrackInfo-based population the play page
+// had: hooks the guide into the global media.current tree, voiding
+// the pipeline-owned scalars that make no sense for a TvView.
+func tvGuideMediaInfo(pm *propcore.PropManager) *tvMediaInfo {
+	mi := &tvMediaInfo{pm: pm}
+	global := pm.GetGlobal()
+	if global == nil {
+		return mi
+	}
+	media := pm.Find(global, "media")
+	if media == nil {
+		return mi
+	}
+	curP := pm.Find(media, "current")
+	if curP == nil {
+		return mi
+	}
+	mi.url = pm.CreateEx(curP, "url", nil, false, false)
+	im := pm.CreateEx(curP, "metadata", nil, false, false)
+	mi.format = pm.CreateEx(im, "format", nil, false, false)
+	iv := pm.CreateEx(curP, "video", nil, false, false)
+	mi.vcodec = pm.CreateEx(iv, "codec", nil, false, false)
+	mi.fps = pm.CreateEx(curP, "fps", nil, false, false)
+	ia := pm.CreateEx(curP, "audio", nil, false, false)
+	mi.acodec = pm.CreateEx(ia, "codec", nil, false, false)
+	io := pm.CreateEx(curP, "io", nil, false, false)
+	mi.info = pm.CreateEx(io, "infoNodes", nil, false, false)
+	ivoid := func(p *propcore.Prop, name string) {
+		pm.SetVoidEx(pm.CreateEx(p, name, nil,
+			false, false), nil)
+	}
+	ivoid(iv, "bitrate")
+	ivoid(iv, "dqlen")
+	ivoid(ia, "bitrate")
+	ivoid(ia, "dqlen")
+	ivoid(curP, "avdiff")
+	ivoid(curP, "avdiffError")
+	if buf := pm.CreateEx(curP, "buffer", nil, false,
+		false); buf != nil {
+		ivoid(buf, "current")
+		ivoid(buf, "limit")
+		ivoid(buf, "delay")
+	}
+	return mi
+}
+
+func (m *tvMediaInfo) clear() {
+	for _, q := range []*propcore.Prop{m.url, m.format,
+		m.vcodec, m.fps, m.acodec} {
+		if q != nil {
+			m.pm.SetVoidEx(q, nil)
+		}
+	}
+	if m.info != nil {
+		m.pm.DestroyChilds(m.info)
+	}
+}
+
+func (m *tvMediaInfo) addInfo(title, info string) {
+	if m.info == nil {
+		return
+	}
+	n := m.pm.CreateEx(nil, "", nil, false, false)
+	m.pm.SetStringEx(m.pm.CreateEx(n, "title", nil, false, false),
+		nil, title, propcore.StringUTF8)
+	m.pm.SetStringEx(m.pm.CreateEx(n, "info", nil, false, false),
+		nil, info, propcore.StringUTF8)
+	m.pm.SetParentEx(n, m.info, nil, "")
+}
+
+func (m *tvMediaInfo) setChannel(ch tvChannel) {
+	m.pm.SetStringEx(m.url, nil, tvPlayURL(ch), propcore.StringUTF8)
+	m.pm.SetStringEx(m.format, nil, "Live TV", propcore.StringUTF8)
+	m.pm.DestroyChilds(m.info)
+	m.addInfo("Channel", ch.Name)
+	m.addInfo("Input", ch.InputID)
+}

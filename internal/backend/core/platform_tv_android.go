@@ -738,71 +738,7 @@ func (bs *BackendSystem) tvGuidePage(propRoot *propcore.Prop,
 
 	// Media info — same TvTrackInfo-based population the play page
 	// had (TvView bypasses the media pipeline).
-	miURL, miFormat, miVCodec, miFPS, miACodec, miInfo :=
-		(*propcore.Prop)(nil), (*propcore.Prop)(nil),
-		(*propcore.Prop)(nil), (*propcore.Prop)(nil),
-		(*propcore.Prop)(nil), (*propcore.Prop)(nil)
-	if global := pm.GetGlobal(); global != nil {
-		if media := pm.Find(global, "media"); media != nil {
-			if curP := pm.Find(media, "current"); curP != nil {
-				miURL = pm.CreateEx(curP, "url", nil, false, false)
-				im := pm.CreateEx(curP, "metadata", nil, false, false)
-				miFormat = pm.CreateEx(im, "format", nil, false, false)
-				iv := pm.CreateEx(curP, "video", nil, false, false)
-				miVCodec = pm.CreateEx(iv, "codec", nil, false, false)
-				miFPS = pm.CreateEx(curP, "fps", nil, false, false)
-				ia := pm.CreateEx(curP, "audio", nil, false, false)
-				miACodec = pm.CreateEx(ia, "codec", nil, false, false)
-				io := pm.CreateEx(curP, "io", nil, false, false)
-				miInfo = pm.CreateEx(io, "infoNodes", nil, false, false)
-				ivoid := func(p *propcore.Prop, name string) {
-					pm.SetVoidEx(pm.CreateEx(p, name, nil,
-						false, false), nil)
-				}
-				ivoid(iv, "bitrate")
-				ivoid(iv, "dqlen")
-				ivoid(ia, "bitrate")
-				ivoid(ia, "dqlen")
-				ivoid(curP, "avdiff")
-				ivoid(curP, "avdiffError")
-				if buf := pm.CreateEx(curP, "buffer", nil, false,
-					false); buf != nil {
-					ivoid(buf, "current")
-					ivoid(buf, "limit")
-					ivoid(buf, "delay")
-				}
-			}
-		}
-	}
-	miClear := func() {
-		for _, q := range []*propcore.Prop{miURL, miFormat, miVCodec,
-			miFPS, miACodec} {
-			if q != nil {
-				pm.SetVoidEx(q, nil)
-			}
-		}
-		if miInfo != nil {
-			pm.DestroyChilds(miInfo)
-		}
-	}
-	miAddInfo := func(title, info string) {
-		if miInfo == nil {
-			return
-		}
-		n := pm.CreateEx(nil, "", nil, false, false)
-		pm.SetStringEx(pm.CreateEx(n, "title", nil, false, false),
-			nil, title, propcore.StringUTF8)
-		pm.SetStringEx(pm.CreateEx(n, "info", nil, false, false),
-			nil, info, propcore.StringUTF8)
-		pm.SetParentEx(n, miInfo, nil, "")
-	}
-	miSetChannel := func(ch tvChannel) {
-		pm.SetStringEx(miURL, nil, tvPlayURL(ch), propcore.StringUTF8)
-		pm.SetStringEx(miFormat, nil, "Live TV", propcore.StringUTF8)
-		pm.DestroyChilds(miInfo)
-		miAddInfo("Channel", ch.Name)
-		miAddInfo("Input", ch.InputID)
-	}
+	mi := tvGuideMediaInfo(pm)
 
 	// ---- timeshift + tracks (same machinery the play page had) ----
 	var (
@@ -815,9 +751,9 @@ func (bs *BackendSystem) tvGuidePage(propRoot *propcore.Prop,
 		pm:        pm,
 		audioProp: audioTracksProp,
 		subProp:   subTracksProp,
-		miVCodec:  miVCodec,
-		miFPS:     miFPS,
-		miACodec:  miACodec,
+		miVCodec:  mi.vcodec,
+		miFPS:     mi.fps,
+		miACodec:  mi.acodec,
 	}
 
 	tsPoll := func() {
@@ -887,8 +823,8 @@ func (bs *BackendSystem) tvGuidePage(propRoot *propcore.Prop,
 		pm.SetStringEx(zaptitleProp, nil, ch.Name, propcore.StringUTF8)
 		pm.SetStringEx(zapurlProp, nil, tvPlayURL(ch), propcore.StringUTF8)
 		bs.tvKvSet("lastChan", tvChanKey(ch))
-		if miURL != nil {
-			miSetChannel(ch)
+		if mi.url != nil {
+			mi.setChannel(ch)
 		}
 		arch.AndroidTvSetVideoRect(0, 0, 0, 0)
 		tvTunedKey = "" // force — dedup is for repeated identical zaps
@@ -1140,7 +1076,7 @@ func (bs *BackendSystem) tvGuidePage(propRoot *propcore.Prop,
 				stopped = true
 				arch.AndroidTvUntune()
 				tvTunedKey = ""
-				miClear()
+				mi.clear()
 			}
 		}, nil, propcore.SubNoInitialUpdate)
 	}
@@ -1155,7 +1091,7 @@ func (bs *BackendSystem) tvGuidePage(propRoot *propcore.Prop,
 				selSub.Unsubscribe()
 			}
 			bs.tvRelease()
-			miClear()
+			mi.clear()
 		}
 	}, nil, propcore.SubNoInitialUpdate|propcore.SubFlagTrackDestroy)
 
