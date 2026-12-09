@@ -734,4 +734,7 @@ func glwRendererRender(gr *glwRoot) {
 	slices.SortStableFunc(gr.grRenderOrder[:gr.grNumRenderJobs], func(a, b GlwRenderOrder) int { return renderOrderCmp(gr, a, b) })
 
 	gr.grBeRenderUnlocked(gr)
+
+	clear(gr.grRenderJobs[:gr.grNumRenderJobs])
+	clear(gr.grRenderOrder[:gr.grNumRenderJobs])
 }

@@ -49,6 +49,7 @@ import (
 	"encoding/hex"
 	"log"
 	"runtime"
+	"runtime/debug"
 	"sync/atomic"
 	"unsafe"
 
@@ -94,6 +95,19 @@ func Java_com_moviango_mediaplayer_Core_coreInit(
 	if !atomic.CompareAndSwapInt32(&coreStarted, 0, 1) {
 		return
 	}
+
+	// Android TV boxes are memory-constrained (1 GiB total on the
+	// TIM Box) and this UI churns gigabytes of small allocations per
+	// hour of grid navigation. With the default GOGC=100 the runtime
+	// lets the heap double before collecting and the scavenger returns
+	// pages lazily, so PSS balloons past 400 MB in minutes and the
+	// kernel low-memory killer reaps the app even though the live heap
+	// stays flat (~90 MiB, verified on-device). Collect eagerly and
+	// cap the runtime footprint with generous headroom over the live
+	// working set; measured effect: steady-state PSS stays ~60-150 MB
+	// under continuous EPG navigation instead of growing unboundedly.
+	debug.SetGCPercent(30)
+	debug.SetMemoryLimit(320 << 20)
 
 	c := C.ml_jni_find_class(env, C.CString("com/moviango/mediaplayer/Core"))
 	arch.STCore = unsafe.Pointer(C.ml_jni_new_global_ref(env, C.jobject(c)))
