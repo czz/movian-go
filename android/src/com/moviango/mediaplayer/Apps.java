@@ -14,6 +14,10 @@ import android.content.pm.ResolveInfo;
 import android.os.Build;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
+import android.graphics.Paint;
+import android.graphics.PorterDuff;
+import android.graphics.PorterDuffXfermode;
+import android.graphics.RectF;
 import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.Drawable;
 import android.provider.Settings;
@@ -35,6 +39,13 @@ public class Apps {
         ctx = c.getApplicationContext();
         iconDir = new File(c.getCacheDir(), "appicons");
         iconDir.mkdirs();
+        // Icon files are versioned (<pkg>.v3.png): drop anything written
+        // by a previous renderer so icons regenerate lazily once.
+        File[] stale = iconDir.listFiles();
+        if (stale != null)
+            for (File f : stale)
+                if (!f.getName().endsWith(".v3.png"))
+                    f.delete();
     }
 
     // list() — JSON array of {pkg,label,icon}; icon is a file:// URL to a
@@ -66,7 +77,7 @@ public class Apps {
                     o.put("pkg", pkg);
                     CharSequence label = ri.loadLabel(pm);
                     o.put("label", label != null ? label.toString() : pkg);
-                    File f = new File(iconDir, pkg + ".png");
+                    File f = new File(iconDir, pkg + ".v3.png");
                     if (!f.exists())
                         writeIcon(pm, pkg, f);
                     if (f.exists())
@@ -79,20 +90,38 @@ public class Apps {
         return arr.toString();
     }
 
+    private static Bitmap roundCorners(Bitmap src, float radius) {
+        Bitmap out = Bitmap.createBitmap(src.getWidth(), src.getHeight(),
+                                         Bitmap.Config.ARGB_8888);
+        Canvas c = new Canvas(out);
+        Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+        c.drawRoundRect(new RectF(0, 0, src.getWidth(), src.getHeight()),
+                        radius, radius, p);
+        p.setXfermode(new PorterDuffXfermode(PorterDuff.Mode.SRC_IN));
+        c.drawBitmap(src, 0, 0, p);
+        return out;
+    }
+
     private static void writeIcon(PackageManager pm, String pkg, File f) {
         try {
             Drawable d = pm.getApplicationIcon(pkg);
-            Bitmap b;
+            Bitmap raw;
             if (d instanceof BitmapDrawable && ((BitmapDrawable) d).getBitmap() != null) {
-                b = ((BitmapDrawable) d).getBitmap();
+                raw = ((BitmapDrawable) d).getBitmap();
             } else {
                 int w = Math.max(1, d.getIntrinsicWidth());
                 int h = Math.max(1, d.getIntrinsicHeight());
-                b = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
-                Canvas c = new Canvas(b);
+                raw = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+                Canvas c = new Canvas(raw);
                 d.setBounds(0, 0, w, h);
                 d.draw(c);
             }
+            // Apply the launcher-style corner rounding to every icon:
+            // adaptive icons are specced for a shape mask over the full
+            // viewport and bitmap icons on TV devices routinely arrive
+            // as hard-edged square plates, while icons that already have
+            // shaped or transparent corners are unaffected.
+            Bitmap b = roundCorners(raw, raw.getWidth() / 10f);
             FileOutputStream out = new FileOutputStream(f);
             b.compress(Bitmap.CompressFormat.PNG, 100, out);
             out.close();
