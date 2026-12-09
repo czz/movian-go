@@ -809,100 +809,15 @@ func (bs *BackendSystem) tvGuidePage(propRoot *propcore.Prop,
 		paused         atomic.Bool
 		tsStart, tsCur int64
 		tsPosMs        int64
-		tracks         []tvTrack
-		lastTracksRaw  string
 	)
 
-	rebuildTrackNodes := func() {
-		pm.DestroyChilds(audioTracksProp)
-		pm.DestroyChilds(subTracksProp)
-		subOn := false
-		for _, t := range tracks {
-			if t.Type == tvTrackTypeSubtitle && t.Selected {
-				subOn = true
-			}
-		}
-		add := func(parent *propcore.Prop, id, title string, sel bool) {
-			n := pm.CreateEx(nil, "", nil, false, false)
-			pm.SetStringEx(pm.CreateEx(n, "trackId", nil, false, false),
-				nil, id, propcore.StringUTF8)
-			pm.SetStringEx(pm.CreateEx(n, "title", nil, false, false),
-				nil, title, propcore.StringUTF8)
-			s := 0
-			if sel {
-				s = 1
-			}
-			pm.SetIntEx(pm.CreateEx(n, "sel", nil, false, false), nil, s)
-			pm.SetParentEx(n, parent, nil, "")
-		}
-		add(subTracksProp, "", "Off", !subOn)
-		for _, t := range tracks {
-			switch t.Type {
-			case tvTrackTypeAudio:
-				add(audioTracksProp, t.ID, tvTrackTitle(t), t.Selected)
-			case tvTrackTypeSubtitle:
-				add(subTracksProp, t.ID, tvTrackTitle(t), t.Selected)
-			}
-		}
-	}
-
-	refreshTracks := func() {
-		raw := arch.AndroidTvTracks()
-		if raw == "" || raw == lastTracksRaw {
-			return
-		}
-		lastTracksRaw = raw
-		var parsed []tvTrack
-		if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
-			return
-		}
-		tracks = parsed
-		rebuildTrackNodes()
-
-		var v *tvTrack
-		var au *tvTrack
-		for i := range tracks {
-			t := &tracks[i]
-			if t.Type == tvTrackTypeVideo && (v == nil || t.Selected) {
-				v = t
-			}
-			if t.Type == tvTrackTypeAudio && (au == nil || t.Selected) {
-				au = t
-			}
-		}
-		if v != nil {
-			codec := v.Enc
-			if codec == "" {
-				codec = "video"
-			}
-			if v.W > 0 && v.H > 0 {
-				codec = fmt.Sprintf("%s %dx%d", codec, v.W, v.H)
-			}
-			pm.SetStringEx(miVCodec, nil, codec, propcore.StringUTF8)
-			if v.FPS > 0 {
-				pm.SetFloatEx(miFPS, nil, float32(v.FPS))
-			}
-		}
-		if au != nil {
-			codec := strings.TrimSpace(au.Enc + " " + au.Lang)
-			if codec == "" {
-				codec = "audio"
-			}
-			if au.Ch > 0 {
-				codec = fmt.Sprintf("%s %dch", codec, au.Ch)
-			}
-			pm.SetStringEx(miACodec, nil, codec, propcore.StringUTF8)
-		}
-	}
-
-	selectTrack := func(typ int, id string) {
-		arch.AndroidTvSelectTrack(typ, id)
-		for i := range tracks {
-			if tracks[i].Type == typ {
-				tracks[i].Selected = tracks[i].ID == id
-			}
-		}
-		rebuildTrackNodes()
+	trk := &tvTracks{
+		pm:        pm,
+		audioProp: audioTracksProp,
+		subProp:   subTracksProp,
+		miVCodec:  miVCodec,
+		miFPS:     miFPS,
+		miACodec:  miACodec,
 	}
 
 	tsPoll := func() {
@@ -1083,7 +998,7 @@ func (bs *BackendSystem) tvGuidePage(propRoot *propcore.Prop,
 					tsPoll()
 				}
 				if atomic.AddInt32(&trackTicks, 1) <= 15 {
-					refreshTracks()
+					trk.refresh()
 				}
 				if atomic.AddInt32(&epgTicks, 1) >= 60 {
 					atomic.StoreInt32(&epgTicks, 0)
@@ -1178,9 +1093,9 @@ func (bs *BackendSystem) tvGuidePage(propRoot *propcore.Prop,
 		case e.Type == event.EVENT_DYNAMIC_ACTION:
 			switch payload := e.Payload; {
 			case strings.HasPrefix(payload, "selaudio:"):
-				selectTrack(tvTrackTypeAudio, payload[9:])
+				trk.selectTrack(tvTrackTypeAudio, payload[9:])
 			case strings.HasPrefix(payload, "selsub:"):
-				selectTrack(tvTrackTypeSubtitle, payload[7:])
+				trk.selectTrack(tvTrackTypeSubtitle, payload[7:])
 			case strings.HasPrefix(payload, "watch:"):
 				if idx, err := strconv.Atoi(payload[6:]); err == nil {
 					tuneIdx(idx)

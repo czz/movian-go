@@ -3,6 +3,8 @@
 package core
 
 import (
+	"encoding/json"
+	"fmt"
 	"strconv"
 	"strings"
 	"sync"
@@ -144,4 +146,113 @@ func (z *tvZap) digit(d int) {
 	})
 	z.mu.Unlock()
 	z.onInput(input)
+}
+
+// tvTracks — audio/subtitle track state: the deserialized provider
+// track list, the model nodes the OSD binds, and the codec scalars
+// mirrored into the media-info tree.
+type tvTracks struct {
+	pm        *propcore.PropManager
+	audioProp *propcore.Prop
+	subProp   *propcore.Prop
+	miVCodec  *propcore.Prop
+	miFPS     *propcore.Prop
+	miACodec  *propcore.Prop
+
+	list    []tvTrack
+	lastRaw string
+}
+
+func (t *tvTracks) rebuildNodes() {
+	pm := t.pm
+	pm.DestroyChilds(t.audioProp)
+	pm.DestroyChilds(t.subProp)
+	subOn := false
+	for _, tr := range t.list {
+		if tr.Type == tvTrackTypeSubtitle && tr.Selected {
+			subOn = true
+		}
+	}
+	add := func(parent *propcore.Prop, id, title string, sel bool) {
+		n := pm.CreateEx(nil, "", nil, false, false)
+		pm.SetStringEx(pm.CreateEx(n, "trackId", nil, false, false),
+			nil, id, propcore.StringUTF8)
+		pm.SetStringEx(pm.CreateEx(n, "title", nil, false, false),
+			nil, title, propcore.StringUTF8)
+		s := 0
+		if sel {
+			s = 1
+		}
+		pm.SetIntEx(pm.CreateEx(n, "sel", nil, false, false), nil, s)
+		pm.SetParentEx(n, parent, nil, "")
+	}
+	add(t.subProp, "", "Off", !subOn)
+	for _, tr := range t.list {
+		switch tr.Type {
+		case tvTrackTypeAudio:
+			add(t.audioProp, tr.ID, tvTrackTitle(tr), tr.Selected)
+		case tvTrackTypeSubtitle:
+			add(t.subProp, tr.ID, tvTrackTitle(tr), tr.Selected)
+		}
+	}
+}
+
+func (t *tvTracks) refresh() {
+	pm := t.pm
+	raw := arch.AndroidTvTracks()
+	if raw == "" || raw == t.lastRaw {
+		return
+	}
+	t.lastRaw = raw
+	var parsed []tvTrack
+	if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
+		return
+	}
+	t.list = parsed
+	t.rebuildNodes()
+
+	var v *tvTrack
+	var au *tvTrack
+	for i := range t.list {
+		tr := &t.list[i]
+		if tr.Type == tvTrackTypeVideo && (v == nil || tr.Selected) {
+			v = tr
+		}
+		if tr.Type == tvTrackTypeAudio && (au == nil || tr.Selected) {
+			au = tr
+		}
+	}
+	if v != nil {
+		codec := v.Enc
+		if codec == "" {
+			codec = "video"
+		}
+		if v.W > 0 && v.H > 0 {
+			codec = fmt.Sprintf("%s %dx%d", codec, v.W, v.H)
+		}
+		pm.SetStringEx(t.miVCodec, nil, codec, propcore.StringUTF8)
+		if v.FPS > 0 {
+			pm.SetFloatEx(t.miFPS, nil, float32(v.FPS))
+		}
+	}
+	if au != nil {
+		codec := strings.TrimSpace(au.Enc + " " + au.Lang)
+		if codec == "" {
+			codec = "audio"
+		}
+		if au.Ch > 0 {
+			codec = fmt.Sprintf("%s %dch", codec, au.Ch)
+		}
+		pm.SetStringEx(t.miACodec, nil, codec, propcore.StringUTF8)
+	}
+}
+
+func (t *tvTracks) selectTrack(typ int, id string) {
+	arch.AndroidTvSelectTrack(typ, id)
+	for i := range t.list {
+		if t.list[i].Type == typ {
+			t.list[i].Selected = t.list[i].ID == id
+		}
+	}
+	t.rebuildNodes()
 }
