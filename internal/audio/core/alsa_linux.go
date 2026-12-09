@@ -192,6 +192,31 @@ retry:
 		cInt = ad.AVR.Read(d.tmp[:need], cInt)
 	}
 
+	// Go-only: scale S16 samples by master_volume * vol_scale.
+	// The pulse backend does this in its write callback; ALSA had no
+	// volume application at all, so the master volume prop and the OSD
+	// slider were inert on every non-pulse Linux build. Output format
+	// is forced to S16 stereo interleaved in reconfig.
+	if cInt > 0 && ad.manager != nil {
+		var s float32
+		if ad.manager.GetMasterMute() == 0 {
+			s = ad.manager.GetMasterVolume() * ad.VolScale
+		}
+		if s != 1 {
+			n := cInt * 2
+			buf16 := unsafe.Slice((*int16)(unsafe.Pointer(&d.tmp[0])), n)
+			for i := range buf16 {
+				v := int32(float32(buf16[i]) * s)
+				if v > 32767 {
+					v = 32767
+				} else if v < -32768 {
+					v = -32768
+				}
+				buf16[i] = int16(v)
+			}
+		}
+	}
+
 	// C: snd_pcm_status → trigger_htstamp → mp_audio_clock* under
 	// mp_clock_mutex (only when pts != AV_NOPTS_VALUE).
 	var status *C.snd_pcm_status_t
