@@ -33,7 +33,12 @@ public class Apps {
 
     public static void init(Context c) {
         ctx = c.getApplicationContext();
-        iconDir = new File(c.getCacheDir(), "appicons");
+        // filesDir, not cacheDir: bookmarks reference these PNGs by
+        // path and the system can wipe the cache at any time, which
+        // would blank the bookmark icons until the apps page happens
+        // to be opened again. filesDir survives exactly as long as the
+        // bookmarks themselves do.
+        iconDir = new File(c.getFilesDir(), "appicons");
         iconDir.mkdirs();
     }
 
