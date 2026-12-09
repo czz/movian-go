@@ -1,10 +1,12 @@
 #import "skin://theme.view"
 
 // Android app launcher item — same contract as items/list/
-// androidapp.view: apps have no URL, activation fires the eventSink
-// the backend subscribed to the package launch. Without this view the
-// grid falls back to rect/default.view, which navOpen()s an empty
-// URL and dead-ends the click.
+// androidapp.view: activation fires the eventSink the backend
+// subscribed to the package launch; the item also carries a real
+// apps:<pkg> url so it can be bookmarked. No plate quad, no border:
+// unlike backdrop-filled tiles the icon does not cover the tile, so
+// the darkened primary-color plate and the GridBorder both showed up
+// as artifacts here.
 widget(container_y, {
 
   focusable: true;
@@ -13,20 +15,10 @@ widget(container_y, {
 
   widget(container_z, {
 
-    widget(quad, {
-      hidden: !$clone.primaryColor;
-      color: $clone.primaryColor;
-    });
-
     widget(image, {
       margin: [1em, 0];
       source: $self.metadata.icon ?? "skin://icons/ic_apps_48px.svg";
-      $clone.primaryColor = RGBToString(primaryColor() * 0.3);
       filterConstraintY: true;
-    });
-
-    widget(border, {
-      style: "GridBorder";
     });
   });
 
