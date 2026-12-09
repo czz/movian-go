@@ -31,6 +31,23 @@ func (sys *System) fontconfigStart() {
 	sys.ft.fcInitialized = true
 }
 
+// FontconfigWarmup forces the fontconfig fontset build (scan on first
+// ever use, cache load afterwards) from a non-render thread, so the
+// cost never lands mid-navigation on the render thread. Takes
+// sys.ft.mutex because production reaches FontconfigResolve with it
+// held (TextRender).
+func (sys *System) FontconfigWarmup() {
+	sys.ft.mutex.Lock()
+	var url [4096]byte
+	// Probe one glyph per major non-Latin script covered by the
+	// language names: forces the fontset build and opens each
+	// fallback face into the per-process face cache.
+	for _, uc := range []int{0x4E2D, 0x0627, 0x0416, 0xD55C, 0x03B1, 0x0E2A, 0x05D0} {
+		sys.FontconfigResolve(uc, 0, "", url[:])
+	}
+	sys.ft.mutex.Unlock()
+}
+
 // C: int fontconfig_resolve(int uc, uint8_t style, const char *family,
 //
 //	char *urlbuf, size_t urllen)

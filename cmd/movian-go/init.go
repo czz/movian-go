@@ -157,6 +157,15 @@ func newAppContext(gc *gconf.T) *appContext {
 	wireUI(ctx, cleanupOnFail)
 	wireNetwork(ctx, gc)
 
+	// Warm the fontconfig fontset + fallback faces in the background
+	// so the first non-Latin text (e.g. the native language names in
+	// Settings → Languages) renders at full speed instead of stalling
+	// the render thread for seconds. Overlaps boot, when the user
+	// expects loading; with a warm disk cache it is fast, and glyph
+	// work is mutex-serialized so this never corrupts rendering —
+	// it merely contends with it during boot.
+	go ctx.textSys.FontconfigWarmup()
+
 	return ctx
 }
 
