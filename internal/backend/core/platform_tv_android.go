@@ -945,48 +945,9 @@ func (bs *BackendSystem) tvGuidePage(propRoot *propcore.Prop,
 	}
 
 	// ---- numeric zap ----
-	const numericZapTimeout = 1800 * time.Millisecond
-	const numericZapMaxDigits = 4
-	var zapMu sync.Mutex
-	var zapInput string
-	var zapSeq uint64
-	var zapTimer *time.Timer
-
-	zapClearLocked := func() {
-		zapInput = ""
-		zapSeq++
-		if zapTimer != nil {
-			zapTimer.Stop()
-			zapTimer = nil
-		}
-	}
-	zapCancel := func() {
-		zapMu.Lock()
-		had := zapInput != ""
-		zapClearLocked()
-		zapMu.Unlock()
-		if had {
-			pm.SetStringEx(numinputProp, nil, "", propcore.StringUTF8)
-		}
-	}
-
-	zapLookup := func(input string) int {
-		iv, ierr := strconv.Atoi(input)
-		for i, ch := range chans {
-			num := strings.TrimSpace(ch.Number)
-			if num == "" {
-				num = strconv.Itoa(i + 1)
-			}
-			if num == input {
-				return i
-			}
-			if ierr == nil {
-				if nv, err := strconv.Atoi(num); err == nil && nv == iv {
-					return i
-				}
-			}
-		}
-		return -1
+	zap := &tvZap{bs: bs, chans: chans}
+	zap.onInput = func(s string) {
+		pm.SetStringEx(numinputProp, nil, s, propcore.StringUTF8)
 	}
 
 	var trackTicks int32
@@ -996,7 +957,7 @@ func (bs *BackendSystem) tvGuidePage(propRoot *propcore.Prop,
 		if i < 0 || i >= len(chans) {
 			return
 		}
-		zapCancel()
+		zap.cancel()
 		cur.Store(int32(i))
 		ch := chans[i]
 		bs.traceSystem.Trace(trace.TRACE_DEBUG, "TV",
@@ -1022,43 +983,7 @@ func (bs *BackendSystem) tvGuidePage(propRoot *propcore.Prop,
 		pm.SetIntEx(pausedProp, nil, 0)
 		refreshEPG()
 	}
-
-	zapCommit := func(seq uint64) {
-		zapMu.Lock()
-		if seq != zapSeq || zapInput == "" {
-			zapMu.Unlock()
-			return
-		}
-		input := zapInput
-		zapMu.Unlock()
-		if idx := zapLookup(input); idx >= 0 {
-			tuneIdx(idx)
-		} else {
-			bs.traceSystem.Trace(trace.TRACE_DEBUG, "TV",
-				"numeric zap: no channel numbered %q", input)
-			zapCancel()
-		}
-	}
-
-	zapDigit := func(d int) {
-		zapMu.Lock()
-		if len(zapInput) >= numericZapMaxDigits {
-			zapMu.Unlock()
-			return
-		}
-		zapInput += string(rune('0' + d))
-		zapSeq++
-		seq := zapSeq
-		input := zapInput
-		if zapTimer != nil {
-			zapTimer.Stop()
-		}
-		zapTimer = time.AfterFunc(numericZapTimeout, func() {
-			zapCommit(seq)
-		})
-		zapMu.Unlock()
-		pm.SetStringEx(numinputProp, nil, input, propcore.StringUTF8)
-	}
+	zap.tune = tuneIdx
 
 	// ---- EPG refresh ----
 	var onGuide func(*epg.Guide)
@@ -1272,7 +1197,7 @@ func (bs *BackendSystem) tvGuidePage(propRoot *propcore.Prop,
 		case e.Type == event.EVENT_UNICODE:
 			if ei, ok := e.Concrete().(*event.EventInt); ok &&
 				ei.Val >= '0' && ei.Val <= '9' {
-				zapDigit(ei.Val - '0')
+				zap.digit(ei.Val - '0')
 			}
 		}
 	}, nil, propcore.SubNoInitialUpdate)
@@ -1308,9 +1233,9 @@ func (bs *BackendSystem) tvGuidePage(propRoot *propcore.Prop,
 	propRoot.Subscribe(func(o any, et propcore.EventType, args ...any) {
 		if et == propcore.EventDestroyed {
 			close(done)
-			zapMu.Lock()
-			zapClearLocked()
-			zapMu.Unlock()
+			zap.mu.Lock()
+			zap.clearLocked()
+			zap.mu.Unlock()
 			if selSub != nil {
 				selSub.Unsubscribe()
 			}
