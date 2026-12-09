@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/czz/movian-go/internal/arch"
+	"github.com/czz/movian-go/internal/epg"
 	propcore "github.com/czz/movian-go/internal/prop"
 	"github.com/czz/movian-go/internal/trace"
 )
@@ -402,4 +403,237 @@ func (t *tvTimeshift) poll() {
 				behind/60000, behind/1000%60,
 				buf/60000, buf/1000%60), propcore.StringUTF8)
 	}
+}
+
+// tvGuideRow — one channel row of the guide grid: metadata props the
+// view binds plus the rendered-state signature used to skip rebuilds.
+type tvGuideRow struct {
+	ch                tvChannel
+	xidx              int
+	gridcells         *propcore.Prop
+	sig               string
+	winStart, winStop *propcore.Prop
+	winTitle, winDesc *propcore.Prop
+}
+
+// tvGrid — the guide grid machinery: ruler slots, per-channel clipped
+// cells, the tuned channel's now/next scalars, the scroll offset and
+// the cached native+XMLTV schedule everything redraws from.
+type tvGrid struct {
+	bs   *BackendSystem
+	pm   *propcore.PropManager
+	rows []tvGuideRow
+	cur  *atomic.Int32
+
+	slotsProp   *propcore.Prop
+	nowoffProp  *propcore.Prop
+	nowunixProp *propcore.Prop
+
+	znStart, znStop, znTitle, znDesc *propcore.Prop
+	zxStart, zxStop, zxTitle         *propcore.Prop
+
+	shift atomic.Int64
+
+	epgMu      sync.Mutex
+	lastNative map[int64][]epg.Event
+	lastGuide  *epg.Guide
+}
+
+// writeNowNext — info-card EPG scalars for the tuned channel.
+func (g *tvGrid) writeNowNext(evs []epg.Event, now time.Time) {
+	pm := g.pm
+	u := now.Unix()
+	var curE, nextE *epg.Event
+	for i := range evs {
+		e := &evs[i]
+		if curE == nil && e.Start <= u && e.Stop > u {
+			curE = e
+			continue
+		}
+		if nextE == nil && e.Start > u {
+			nextE = e
+			break
+		}
+	}
+	setE := func(start, stop, title, desc *propcore.Prop,
+		e *epg.Event) {
+		if e == nil {
+			pm.SetIntEx(start, nil, 0)
+			pm.SetIntEx(stop, nil, 0)
+			pm.SetStringEx(title, nil, "", propcore.StringUTF8)
+			if desc != nil {
+				pm.SetStringEx(desc, nil, "", propcore.StringUTF8)
+			}
+			return
+		}
+		pm.SetIntEx(start, nil, int(e.Start))
+		pm.SetIntEx(stop, nil, int(e.Stop))
+		pm.SetStringEx(title, nil, e.Title, propcore.StringUTF8)
+		if desc != nil {
+			pm.SetStringEx(desc, nil, e.Desc, propcore.StringUTF8)
+		}
+	}
+	setE(g.znStart, g.znStop, g.znTitle, g.znDesc, curE)
+	setE(g.zxStart, g.zxStop, g.zxTitle, nil, nextE)
+}
+
+// channelEvents — merged native+XMLTV schedule for one channel,
+// window starting an hour in the past so the grid's past slot
+// and the still-airing programme are covered.
+func (g *tvGrid) channelEvents(ch tvChannel,
+	native map[int64][]epg.Event, gd *epg.Guide,
+	now time.Time) []epg.Event {
+	from := now.Add(-time.Hour)
+	end := now.Add(24 * time.Hour)
+	evs := tvNativeEventsFor(native, ch, from, end)
+	if gd != nil {
+		evs = tvMergeEvents(evs, gd.EventsFor(ch.Name, from, end))
+	}
+	return evs
+}
+
+// fill — rebuild ruler + per-channel gridcells, skipping channels
+// whose rendered state is unchanged. The signature must include the
+// window start: at half-hour boundaries the grid shifts even when
+// the schedule does not. shift is the manual horizontal scroll of
+// the guide window in minutes (left/right in the grid), clamped to
+// [0, 20h]: the rolling window covers the near past already and the
+// schedule reaches ~24 h ahead, so shifting backwards makes little
+// sense.
+func (g *tvGrid) fill(native map[int64][]epg.Event, gd *epg.Guide) {
+	pm := g.pm
+	now := time.Now()
+	pm.SetIntEx(g.nowunixProp, nil, int(now.Unix()))
+	w0, _ := tvGridWindow(now)
+	w0 += g.shift.Load() * 60
+	pm.SetIntEx(g.nowoffProp, nil,
+		int((now.Unix()-w0)/60))
+	// Ruler — one 30-minute slot per cell.
+	pm.DestroyChilds(g.slotsProp)
+	for t := w0; t < w0+tvGridSpan; t += 1800 {
+		n := pm.CreateEx(nil, "", nil, false, false)
+		m := pm.CreateEx(n, "metadata", nil, false, false)
+		pm.SetIntEx(pm.CreateEx(m, "start", nil, false, false),
+			nil, int(t))
+		pm.SetIntEx(pm.CreateEx(m, "stop", nil, false, false),
+			nil, int(t+1800))
+		pm.SetIntEx(pm.CreateEx(m, "w", nil, false, false),
+			nil, 30)
+		pm.SetParentEx(n, g.slotsProp, nil, "")
+	}
+	for i := range g.rows {
+		evs := g.channelEvents(g.rows[i].ch, native, gd, now)
+		sig := epgEventsSig(evs, now) +
+			fmt.Sprintf("@%d", w0)
+		if int(g.cur.Load()) == i {
+			g.writeNowNext(evs, now)
+		}
+		if sig == g.rows[i].sig {
+			continue
+		}
+		g.rows[i].sig = sig
+		pm.DestroyChilds(g.rows[i].gridcells)
+		cells := tvGridCells(evs, now, g.shift.Load())
+		first := -1
+		curCell := -1
+		for ci, c := range cells {
+			if !c.Empty && first < 0 {
+				first = ci
+			}
+			if c.Cur {
+				curCell = ci
+			}
+			n := pm.CreateEx(nil, "", nil, false, false)
+			m := pm.CreateEx(n, "metadata", nil, false, false)
+			pm.SetStringEx(pm.CreateEx(m, "title", nil,
+				false, false), nil, c.Title, propcore.StringUTF8)
+			pm.SetIntEx(pm.CreateEx(m, "start", nil,
+				false, false), nil, int(c.Start))
+			pm.SetIntEx(pm.CreateEx(m, "stop", nil,
+				false, false), nil, int(c.Stop))
+			pm.SetIntEx(pm.CreateEx(m, "estart", nil,
+				false, false), nil, int(c.EStart))
+			pm.SetIntEx(pm.CreateEx(m, "estop", nil,
+				false, false), nil, int(c.EStop))
+			v := 0
+			if c.Cur {
+				v = 1
+			}
+			pm.SetIntEx(pm.CreateEx(m, "cur", nil,
+				false, false), nil, v)
+			v = 0
+			if c.Empty {
+				v = 1
+			}
+			pm.SetIntEx(pm.CreateEx(m, "empty", nil,
+				false, false), nil, v)
+			pm.SetIntEx(pm.CreateEx(m, "xidx", nil,
+				false, false), nil, g.rows[i].xidx)
+			pm.SetParentEx(n, g.rows[i].gridcells, nil, "")
+		}
+		// Strip programme — the cell on air now when it is
+		// inside the window (it is the one the row highlights),
+		// otherwise the first programme of the scrolled window.
+		sel := first
+		if curCell >= 0 {
+			sel = curCell
+		}
+		if sel >= 0 {
+			c := cells[sel]
+			pm.SetIntEx(g.rows[i].winStart, nil, int(c.EStart))
+			pm.SetIntEx(g.rows[i].winStop, nil, int(c.EStop))
+			pm.SetStringEx(g.rows[i].winTitle, nil, c.Title,
+				propcore.StringUTF8)
+			pm.SetStringEx(g.rows[i].winDesc, nil, c.Desc,
+				propcore.StringUTF8)
+		} else {
+			pm.SetIntEx(g.rows[i].winStart, nil, 0)
+			pm.SetIntEx(g.rows[i].winStop, nil, 0)
+			pm.SetStringEx(g.rows[i].winTitle, nil, "",
+				propcore.StringUTF8)
+			pm.SetStringEx(g.rows[i].winDesc, nil, "",
+				propcore.StringUTF8)
+		}
+	}
+}
+
+// refreshEPG — re-read the provider schedule and redraw.
+func (g *tvGrid) refreshEPG(chans []tvChannel, onGuide func(*epg.Guide)) {
+	g.epgMu.Lock()
+	defer g.epgMu.Unlock()
+	native := g.bs.tvLoadNativeEPG()
+	gd := g.bs.tvGuideGet(chans, onGuide)
+	g.lastNative, g.lastGuide = native, gd
+	g.fill(native, gd)
+}
+
+// refreshCache — minute ticks must advance the rolling window and
+// programme progress, but that does not require dumping and
+// unmarshalling the provider's whole programme table every time.
+// Use the cached schedule here; refreshEPG re-reads the provider
+// on a slower clock.
+func (g *tvGrid) refreshCache() {
+	g.epgMu.Lock()
+	defer g.epgMu.Unlock()
+	g.fill(g.lastNative, g.lastGuide)
+}
+
+// shiftBy — cheap window re-render on left/right scroll: reuses the
+// last fetched schedule instead of re-querying the provider on every
+// key repeat.
+func (g *tvGrid) shiftBy(d int64) {
+	g.epgMu.Lock()
+	defer g.epgMu.Unlock()
+	v := g.shift.Load() + d
+	if v < 0 {
+		v = 0
+	}
+	if v > 20*60 {
+		v = 20 * 60
+	}
+	if v == g.shift.Load() && d != 0 {
+		return
+	}
+	g.shift.Store(v)
+	g.fill(g.lastNative, g.lastGuide)
 }

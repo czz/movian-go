@@ -536,15 +536,7 @@ func (bs *BackendSystem) tvGuidePage(propRoot *propcore.Prop,
 	// tuned channel's now/next scalars, and a 24h event tree for every
 	// channel costs tens of megabytes of prop nodes on large lineups.
 	nodesProp := pm.CreateEx(model, "nodes", nil, false, false)
-	type chRow struct {
-		ch                tvChannel
-		xidx              int
-		gridcells         *propcore.Prop
-		sig               string
-		winStart, winStop *propcore.Prop
-		winTitle, winDesc *propcore.Prop
-	}
-	rows := make([]chRow, len(chans))
+	rows := make([]tvGuideRow, len(chans))
 	for i, ch := range chans {
 		item := pm.CreateEx(nil, "", nil, false, false)
 		im := pm.CreateEx(item, "metadata", nil, false, false)
@@ -577,165 +569,22 @@ func (bs *BackendSystem) tvGuidePage(propRoot *propcore.Prop,
 	var cur atomic.Int32
 	cur.Store(-1)
 
-	// zapWriteNowNext — info-card EPG scalars for the tuned channel.
-	var zapWriteNowNext func(evs []epg.Event, now time.Time)
-	zapWriteNowNext = func(evs []epg.Event, now time.Time) {
-		u := now.Unix()
-		var curE, nextE *epg.Event
-		for i := range evs {
-			e := &evs[i]
-			if curE == nil && e.Start <= u && e.Stop > u {
-				curE = e
-				continue
-			}
-			if nextE == nil && e.Start > u {
-				nextE = e
-				break
-			}
-		}
-		setE := func(start, stop, title, desc *propcore.Prop,
-			e *epg.Event) {
-			if e == nil {
-				pm.SetIntEx(start, nil, 0)
-				pm.SetIntEx(stop, nil, 0)
-				pm.SetStringEx(title, nil, "", propcore.StringUTF8)
-				if desc != nil {
-					pm.SetStringEx(desc, nil, "", propcore.StringUTF8)
-				}
-				return
-			}
-			pm.SetIntEx(start, nil, int(e.Start))
-			pm.SetIntEx(stop, nil, int(e.Stop))
-			pm.SetStringEx(title, nil, e.Title, propcore.StringUTF8)
-			if desc != nil {
-				pm.SetStringEx(desc, nil, e.Desc, propcore.StringUTF8)
-			}
-		}
-		setE(znStart, znStop, znTitle, znDesc, curE)
-		setE(zxStart, zxStop, zxTitle, nil, nextE)
+	grid := &tvGrid{
+		bs:          bs,
+		pm:          pm,
+		rows:        rows,
+		cur:         &cur,
+		slotsProp:   gridslotsProp,
+		nowoffProp:  nowoffProp,
+		nowunixProp: nowunixProp,
+		znStart:     znStart,
+		znStop:      znStop,
+		znTitle:     znTitle,
+		znDesc:      znDesc,
+		zxStart:     zxStart,
+		zxStop:      zxStop,
+		zxTitle:     zxTitle,
 	}
-
-	// channelEvents — merged native+XMLTV schedule for one channel,
-	// window starting an hour in the past so the grid's past slot
-	// and the still-airing programme are covered.
-	channelEvents := func(ch tvChannel,
-		native map[int64][]epg.Event, g *epg.Guide,
-		now time.Time) []epg.Event {
-		from := now.Add(-time.Hour)
-		end := now.Add(24 * time.Hour)
-		evs := tvNativeEventsFor(native, ch, from, end)
-		if g != nil {
-			evs = tvMergeEvents(evs, g.EventsFor(ch.Name, from, end))
-		}
-		return evs
-	}
-
-	// fillGrid — rebuild ruler + per-channel gridcells, skipping
-	// channels whose rendered state is unchanged. The
-	// signature must include the window start: at half-hour
-	// boundaries the grid shifts even when the schedule does not.
-	// gridShift — manual horizontal scroll of the guide window in
-	// minutes (left/right in the grid), clamped to [0, 20h]: the
-	// rolling window covers the near past already and the schedule
-	// reaches ~24 h ahead, so shifting backwards makes little sense.
-	var gridShift atomic.Int64
-	var fillGrid func(native map[int64][]epg.Event, g *epg.Guide)
-	fillGrid = func(native map[int64][]epg.Event, g *epg.Guide) {
-		now := time.Now()
-		pm.SetIntEx(nowunixProp, nil, int(now.Unix()))
-		w0, _ := tvGridWindow(now)
-		w0 += gridShift.Load() * 60
-		pm.SetIntEx(nowoffProp, nil,
-			int((now.Unix()-w0)/60))
-		// Ruler — one 30-minute slot per cell.
-		pm.DestroyChilds(gridslotsProp)
-		for t := w0; t < w0+tvGridSpan; t += 1800 {
-			n := pm.CreateEx(nil, "", nil, false, false)
-			m := pm.CreateEx(n, "metadata", nil, false, false)
-			pm.SetIntEx(pm.CreateEx(m, "start", nil, false, false),
-				nil, int(t))
-			pm.SetIntEx(pm.CreateEx(m, "stop", nil, false, false),
-				nil, int(t+1800))
-			pm.SetIntEx(pm.CreateEx(m, "w", nil, false, false),
-				nil, 30)
-			pm.SetParentEx(n, gridslotsProp, nil, "")
-		}
-		for i := range rows {
-			evs := channelEvents(rows[i].ch, native, g, now)
-			sig := epgEventsSig(evs, now) +
-				fmt.Sprintf("@%d", w0)
-			if int(cur.Load()) == i {
-				zapWriteNowNext(evs, now)
-			}
-			if sig == rows[i].sig {
-				continue
-			}
-			rows[i].sig = sig
-			pm.DestroyChilds(rows[i].gridcells)
-			cells := tvGridCells(evs, now, gridShift.Load())
-			first := -1
-			curCell := -1
-			for ci, c := range cells {
-				if !c.Empty && first < 0 {
-					first = ci
-				}
-				if c.Cur {
-					curCell = ci
-				}
-				n := pm.CreateEx(nil, "", nil, false, false)
-				m := pm.CreateEx(n, "metadata", nil, false, false)
-				pm.SetStringEx(pm.CreateEx(m, "title", nil,
-					false, false), nil, c.Title, propcore.StringUTF8)
-				pm.SetIntEx(pm.CreateEx(m, "start", nil,
-					false, false), nil, int(c.Start))
-				pm.SetIntEx(pm.CreateEx(m, "stop", nil,
-					false, false), nil, int(c.Stop))
-				pm.SetIntEx(pm.CreateEx(m, "estart", nil,
-					false, false), nil, int(c.EStart))
-				pm.SetIntEx(pm.CreateEx(m, "estop", nil,
-					false, false), nil, int(c.EStop))
-				v := 0
-				if c.Cur {
-					v = 1
-				}
-				pm.SetIntEx(pm.CreateEx(m, "cur", nil,
-					false, false), nil, v)
-				v = 0
-				if c.Empty {
-					v = 1
-				}
-				pm.SetIntEx(pm.CreateEx(m, "empty", nil,
-					false, false), nil, v)
-				pm.SetIntEx(pm.CreateEx(m, "xidx", nil,
-					false, false), nil, rows[i].xidx)
-				pm.SetParentEx(n, rows[i].gridcells, nil, "")
-			}
-			// Strip programme — the cell on air now when it is
-			// inside the window (it is the one the row highlights),
-			// otherwise the first programme of the scrolled window.
-			sel := first
-			if curCell >= 0 {
-				sel = curCell
-			}
-			if sel >= 0 {
-				c := cells[sel]
-				pm.SetIntEx(rows[i].winStart, nil, int(c.EStart))
-				pm.SetIntEx(rows[i].winStop, nil, int(c.EStop))
-				pm.SetStringEx(rows[i].winTitle, nil, c.Title,
-					propcore.StringUTF8)
-				pm.SetStringEx(rows[i].winDesc, nil, c.Desc,
-					propcore.StringUTF8)
-			} else {
-				pm.SetIntEx(rows[i].winStart, nil, 0)
-				pm.SetIntEx(rows[i].winStop, nil, 0)
-				pm.SetStringEx(rows[i].winTitle, nil, "",
-					propcore.StringUTF8)
-				pm.SetStringEx(rows[i].winDesc, nil, "",
-					propcore.StringUTF8)
-			}
-		}
-	}
-
 	// Media info — same TvTrackInfo-based population the play page
 	// had (TvView bypasses the media pipeline).
 	mi := tvGuideMediaInfo(pm)
@@ -802,44 +651,8 @@ func (bs *BackendSystem) tvGuidePage(propRoot *propcore.Prop,
 
 	// ---- EPG refresh ----
 	var onGuide func(*epg.Guide)
-	var epgMu sync.Mutex
-	var lastNative map[int64][]epg.Event
-	var lastGuide *epg.Guide
 	refreshEPG = func() {
-		epgMu.Lock()
-		defer epgMu.Unlock()
-		native := bs.tvLoadNativeEPG()
-		g := bs.tvGuideGet(chans, onGuide)
-		lastNative, lastGuide = native, g
-		fillGrid(native, g)
-	}
-	// Minute ticks must advance the rolling window and programme
-	// progress, but that does not require dumping and unmarshalling the
-	// provider's whole programme table every time. Use the cached
-	// schedule here; refreshEPG re-reads the provider on a slower clock.
-	refreshEPGCache := func() {
-		epgMu.Lock()
-		defer epgMu.Unlock()
-		fillGrid(lastNative, lastGuide)
-	}
-	// gridShiftBy — cheap window re-render on left/right scroll:
-	// reuses the last fetched schedule instead of re-querying the
-	// provider on every key repeat.
-	gridShiftBy := func(d int64) {
-		epgMu.Lock()
-		defer epgMu.Unlock()
-		v := gridShift.Load() + d
-		if v < 0 {
-			v = 0
-		}
-		if v > 20*60 {
-			v = 20 * 60
-		}
-		if v == gridShift.Load() && d != 0 {
-			return
-		}
-		gridShift.Store(v)
-		fillGrid(lastNative, lastGuide)
+		grid.refreshEPG(chans, onGuide)
 	}
 	onGuide = func(g *epg.Guide) {
 		refreshEPG()
@@ -906,7 +719,7 @@ func (bs *BackendSystem) tvGuidePage(propRoot *propcore.Prop,
 						atomic.StoreInt32(&nativeEPGTicks, 0)
 						refreshEPG()
 					} else {
-						refreshEPGCache()
+						grid.refreshCache()
 					}
 				}
 			}
@@ -1001,12 +814,12 @@ func (bs *BackendSystem) tvGuidePage(propRoot *propcore.Prop,
 					tuneIdx(idx)
 				}
 			case payload == "gridfwd":
-				gridShiftBy(30)
+				grid.shiftBy(30)
 			case payload == "gridback":
-				gridShiftBy(-30)
+				grid.shiftBy(-30)
 			case payload == "gridhome":
-				if gridShift.Load() != 0 {
-					gridShiftBy(-gridShift.Load())
+				if grid.shift.Load() != 0 {
+					grid.shiftBy(-grid.shift.Load())
 				}
 			}
 		case e.Type == event.EVENT_UNICODE:
