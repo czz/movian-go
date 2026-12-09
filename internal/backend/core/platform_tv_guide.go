@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/czz/movian-go/internal/arch"
@@ -347,4 +348,58 @@ func (m *tvMediaInfo) setChannel(ch tvChannel) {
 	m.pm.DestroyChilds(m.info)
 	m.addInfo("Channel", ch.Name)
 	m.addInfo("Input", ch.InputID)
+}
+
+// tvTimeshift — timeshift window state: the provider start/current
+// cursors in milliseconds, the derived position, and the OSD props
+// they mirror into. start/cur/posMs are accessed atomically.
+type tvTimeshift struct {
+	pm   *propcore.PropManager
+	posP *propcore.Prop
+	bufP *propcore.Prop
+	txtP *propcore.Prop
+
+	start int64
+	cur   int64
+	posMs int64
+}
+
+func (t *tvTimeshift) poll() {
+	pm := t.pm
+	s := arch.AndroidTvTimeshift()
+	if s == "" {
+		return
+	}
+	var st, cu int64
+	if n, _ := fmt.Sscanf(s, "%d;%d", &st, &cu); n != 2 {
+		return
+	}
+	atomic.StoreInt64(&t.start, st)
+	atomic.StoreInt64(&t.cur, cu)
+	now := time.Now().UnixMilli()
+	behind := now - cu
+	if behind < 0 {
+		behind = 0
+	}
+	buf := cu - st
+	if buf < 0 {
+		buf = 0
+	}
+	win := now - st
+	if win < buf {
+		win = buf
+	}
+	atomic.StoreInt64(&t.posMs, buf)
+	pm.SetFloatEx(t.posP, nil, float32(buf)/1000)
+	pm.SetFloatEx(t.bufP, nil, float32(win)/1000)
+	if behind < 3000 {
+		pm.SetStringEx(t.txtP, nil,
+			fmt.Sprintf("LIVE · buffer %d:%02d",
+				buf/60000, buf/1000%60), propcore.StringUTF8)
+	} else {
+		pm.SetStringEx(t.txtP, nil,
+			fmt.Sprintf("-%d:%02d · buffer %d:%02d",
+				behind/60000, behind/1000%60,
+				buf/60000, buf/1000%60), propcore.StringUTF8)
+	}
 }

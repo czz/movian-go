@@ -741,11 +741,7 @@ func (bs *BackendSystem) tvGuidePage(propRoot *propcore.Prop,
 	mi := tvGuideMediaInfo(pm)
 
 	// ---- timeshift + tracks (same machinery the play page had) ----
-	var (
-		paused         atomic.Bool
-		tsStart, tsCur int64
-		tsPosMs        int64
-	)
+	var paused atomic.Bool
 
 	trk := &tvTracks{
 		pm:        pm,
@@ -756,43 +752,11 @@ func (bs *BackendSystem) tvGuidePage(propRoot *propcore.Prop,
 		miACodec:  mi.acodec,
 	}
 
-	tsPoll := func() {
-		s := arch.AndroidTvTimeshift()
-		if s == "" {
-			return
-		}
-		var st, cu int64
-		if n, _ := fmt.Sscanf(s, "%d;%d", &st, &cu); n != 2 {
-			return
-		}
-		atomic.StoreInt64(&tsStart, st)
-		atomic.StoreInt64(&tsCur, cu)
-		now := time.Now().UnixMilli()
-		behind := now - cu
-		if behind < 0 {
-			behind = 0
-		}
-		buf := cu - st
-		if buf < 0 {
-			buf = 0
-		}
-		win := now - st
-		if win < buf {
-			win = buf
-		}
-		atomic.StoreInt64(&tsPosMs, buf)
-		pm.SetFloatEx(tsPosProp, nil, float32(buf)/1000)
-		pm.SetFloatEx(tsBufProp, nil, float32(win)/1000)
-		if behind < 3000 {
-			pm.SetStringEx(tsTextProp, nil,
-				fmt.Sprintf("LIVE · buffer %d:%02d",
-					buf/60000, buf/1000%60), propcore.StringUTF8)
-		} else {
-			pm.SetStringEx(tsTextProp, nil,
-				fmt.Sprintf("-%d:%02d · buffer %d:%02d",
-					behind/60000, behind/1000%60,
-					buf/60000, buf/1000%60), propcore.StringUTF8)
-		}
+	ts := &tvTimeshift{
+		pm:   pm,
+		posP: tsPosProp,
+		bufP: tsBufProp,
+		txtP: tsTextProp,
 	}
 
 	// ---- numeric zap ----
@@ -931,7 +895,7 @@ func (bs *BackendSystem) tvGuidePage(propRoot *propcore.Prop,
 				return
 			case <-time.After(time.Second):
 				if int(cur.Load()) >= 0 {
-					tsPoll()
+					ts.poll()
 				}
 				if atomic.AddInt32(&trackTicks, 1) <= 15 {
 					trk.refresh()
@@ -959,11 +923,11 @@ func (bs *BackendSystem) tvGuidePage(propRoot *propcore.Prop,
 			return
 		}
 		ms := int64(v * 1000)
-		diff := ms - atomic.LoadInt64(&tsPosMs)
+		diff := ms - atomic.LoadInt64(&ts.posMs)
 		if diff < 0 {
 			diff = -diff
 		}
-		start := atomic.LoadInt64(&tsStart)
+		start := atomic.LoadInt64(&ts.start)
 		if diff <= 1500 || start <= 0 {
 			return
 		}
@@ -1009,9 +973,9 @@ func (bs *BackendSystem) tvGuidePage(propRoot *propcore.Prop,
 			pm.SetIntEx(pausedProp, nil, v)
 			arch.AndroidTvPause(p)
 		case e.IsAction(event.ACTION_SEEK_BACKWARD):
-			tsPoll()
-			start, cu := atomic.LoadInt64(&tsStart),
-				atomic.LoadInt64(&tsCur)
+			ts.poll()
+			start, cu := atomic.LoadInt64(&ts.start),
+				atomic.LoadInt64(&ts.cur)
 			if cu-start > 5000 {
 				t := cu - 30000
 				if t < start {
@@ -1020,8 +984,8 @@ func (bs *BackendSystem) tvGuidePage(propRoot *propcore.Prop,
 				arch.AndroidTvSeekTo(t)
 			}
 		case e.IsAction(event.ACTION_SEEK_FORWARD):
-			tsPoll()
-			t := atomic.LoadInt64(&tsCur) + 30000
+			ts.poll()
+			t := atomic.LoadInt64(&ts.cur) + 30000
 			if now := time.Now().UnixMilli(); t > now {
 				t = now
 			}
