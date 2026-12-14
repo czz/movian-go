@@ -11,7 +11,6 @@ import (
 	"unsafe"
 
 	"github.com/czz/movian-go/internal/libav"
-	"github.com/czz/movian-go/internal/media/buffer"
 	mediacore "github.com/czz/movian-go/internal/media/core"
 	"github.com/czz/movian-go/internal/misc/avgtime"
 	propcore "github.com/czz/movian-go/internal/prop"
@@ -709,7 +708,7 @@ func LibAVDecodeVideo(mc *mediacore.MediaCodec, vd *VideoDecoder, mq *mediacore.
 	// This mirrors C's reordered_opaque mechanism using AV_CODEC_FLAG_COPY_OPAQUE.
 	var opaqueVal uintptr
 	if mb != nil {
-		buffer.CopyMetaFromMB(&vd.Reorder[vd.ReorderPtr], mb)
+		mediacore.CopyMbmFromMb(&vd.Reorder[vd.ReorderPtr], mb)
 		opaqueVal = uintptr(vd.ReorderPtr + 1)
 		vd.ReorderPtr = (vd.ReorderPtr + 1) & 255
 	}
@@ -843,7 +842,7 @@ func LibAVDecodeVideo(mc *mediacore.MediaCodec, vd *VideoDecoder, mq *mediacore.
 		} else if mb != nil {
 			// Opaque not set (codec doesn't support COPY_OPAQUE or frame
 			// from drain) -- fall back to current packet metadata
-			buffer.CopyMetaFromMB(&mbm, mb)
+			mediacore.CopyMbmFromMb(&mbm, mb)
 		}
 
 		// C: libav.c:360-361 — skipped frames are decoded but never

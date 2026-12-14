@@ -634,7 +634,7 @@ func enqueuePacketCommon(td *tsDemuxer, mb *mediacore.MediaBuf,
 	mb.UserTime = userTime
 	mb.DTS = dts
 	mb.PTS = pts
-	mb.Flags.DriveClock = driveClock
+	mb.DriveClock = driveClock
 
 	mb.Codec = mediacore.MediaCodecRef(codec)
 	mb.DataType = dataType

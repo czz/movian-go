@@ -214,7 +214,7 @@ func cedarDecode(mc *mediacore.MediaCodec, vdi any,
 			fi.Duration = int64(cd.estDur)
 		}
 
-		fi.DriveClock = mb.Flags.DriveClock
+		fi.DriveClock = mb.DriveClock
 		fi.Interlaced = pic.pic.is_progressive == 0
 		fi.TFF = pic.pic.top_field_first != 0
 		fi.TopFieldFirst = fi.TFF
