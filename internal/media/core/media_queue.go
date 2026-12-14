@@ -79,7 +79,7 @@ func MediaBufAllocUnlocked(mp *MediaPipe, size int) *MediaBuf {
 }
 
 // CopyMbmFromMb copies buffer meta from a media buffer.
-// C: copy_mbm_from_mb (media_buf.c:82)
+// C: copy_mbm_from_mb (media_buf.c:90)
 func CopyMbmFromMb(mbm *MediaBufMeta, mb *MediaBuf) {
 	mbm.UserTime = mb.UserTime
 	mbm.PTS = mb.PTS
@@ -87,6 +87,10 @@ func CopyMbmFromMb(mbm *MediaBufMeta, mb *MediaBuf) {
 	mbm.Epoch = mb.Epoch
 	mbm.Duration = mb.Duration
 	mbm.Flags = mb.Flags
+	// C copies mb_flags.u32, which also holds these three (media_buf.h).
+	mbm.AspectOverride = mb.AspectOverride
+	mbm.DisableDeinterlacer = mb.DisableDeinterlacer
+	mbm.DriveClock = mb.DriveClock
 	mbm.Sequence = mb.Sequence
 }
 

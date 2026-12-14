@@ -43,20 +43,6 @@ func Free(pool *mediacore.MediaBufPool, mb *mediacore.MediaBuf) {
 	}
 }
 
-// CopyMetaFromMB copies metadata from a media buffer
-func CopyMetaFromMB(mbm *mediacore.MediaBufMeta, mb *mediacore.MediaBuf) {
-	mbm.PTS = mb.PTS
-	mbm.DTS = mb.DTS
-	mbm.Duration = mb.Duration
-	mbm.UserTime = mb.UserTime
-	mbm.Epoch = mb.Epoch
-	mbm.Sequence = mb.Sequence
-	mbm.Flags = mb.Flags
-	mbm.AspectOverride = mb.AspectOverride
-	mbm.DisableDeinterlacer = mb.DisableDeinterlacer
-	mbm.DriveClock = mb.DriveClock
-}
-
 // MediaBufFreeLocked frees a media buffer (locked version)
 func MediaBufFreeLocked(mp *mediacore.MediaPipe, mb *mediacore.MediaBuf) {
 	if mb.Dtor != nil {
@@ -112,23 +98,6 @@ func GetData(mb *mediacore.MediaBuf) []byte {
 // GetSize returns the size of a media buffer
 func GetSize(mb *mediacore.MediaBuf) int {
 	return mb.Size
-}
-
-// Clone creates a clone of a media buffer
-func Clone(mb *mediacore.MediaBuf) *mediacore.MediaBuf {
-	newMB := &mediacore.MediaBuf{
-		Data:     make([]byte, len(mb.Data)),
-		Size:     mb.Size,
-		PTS:      mb.PTS,
-		DTS:      mb.DTS,
-		Duration: mb.Duration,
-		UserTime: mb.UserTime,
-		Epoch:    mb.Epoch,
-		Sequence: mb.Sequence,
-		Flags:    mb.Flags,
-	}
-	copy(newMB.Data, mb.Data)
-	return newMB
 }
 
 // SetData sets the data for a media buffer

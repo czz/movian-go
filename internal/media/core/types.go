@@ -350,7 +350,6 @@ type MediaBufFlags struct {
 	EOF           bool
 	Keyframe      bool
 	Flush         bool
-	DriveClock    int
 }
 
 // MediaBuf represents a media buffer
@@ -373,7 +372,7 @@ type MediaBuf struct {
 	CodecID     CodecID
 	Stream      int
 	FontContext any
-	DriveClock  int
+	DriveClock  int // C: mb_drive_clock, a macro for mb_flags.drive_clock: the only drive-clock field
 	Priority    int
 
 	// C union members: mb_data32 (above), mb_rate, mb_float, mb_prop,
