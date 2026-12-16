@@ -332,11 +332,39 @@ func glwImageRender(w *Glw, rc *glwRctx) {
 	}
 }
 
+// glwImageBorderAxis fills out with the four coordinates of one axis of a
+// nine-slice split: the two edges, and the two rows inset from them by their
+// borders. The axis runs from start to end and the CALLER states which way
+// round that is (see glwImageLayoutTesselated). borderStart belongs to the
+// start edge and borderEnd to the end edge. A border wider than half the box
+// clamps to the middle rather than crossing over, so the result is always
+// monotone from start to end.
+//
+// C: glw_image_border_axis (glw_image_border.h, Buksa/movian 593627edd)
+func glwImageBorderAxis(out *[4]float32, start float32, borderStart, borderEnd int16,
+	end, extent float32) {
+	span := end - start
+	insetStart := start + span*float32(borderStart)/extent
+	insetEnd := end - span*float32(borderEnd)/extent
+
+	out[0] = start
+	out[3] = end
+
+	// Neither inset may pass the middle, whichever way the axis runs.
+	if span > 0 {
+		out[1] = glwMin(insetStart, 0.0)
+		out[2] = glwMax(insetEnd, 0.0)
+	} else {
+		out[1] = glwMax(insetStart, 0.0)
+		out[2] = glwMin(insetEnd, 0.0)
+	}
+}
+
 // C: static void glw_image_layout_tesselated (glw_image.c:388-423)
 func glwImageLayoutTesselated(gr *glwRoot, rc *glwRctx,
 	gi *GlwImage, glt *GlwLoadableTexture) {
 	var tex [4][2]float32
-	var vex [4][2]float32
+	var vex [2][4]float32
 
 	i := 0
 
@@ -358,19 +386,22 @@ func glwImageLayoutTesselated(gr *glwRoot, rc *glwRctx,
 	tex[2][1] = glt.gltT - float32(gi.giBorder[3])/float32(glt.gltYs)
 	tex[3][1] = glt.gltT
 
-	vex[0][0] = -1.0
-	vex[1][0] = glwMin(-1.0+2.0*float32(gi.giBorder[0])/float32(rc.rcWidth), 0.0)
-	vex[2][0] = glwMax(1.0-2.0*float32(gi.giBorder[2])/float32(rc.rcWidth), 0.0)
-	vex[3][0] = 1.0
-
-	vex[0][1] = -1.0
-	vex[1][1] = glwMax(1.0-2.0*float32(gi.giBorder[1])/float32(rc.rcHeight), 0.0)
-	vex[2][1] = glwMin(-1.0+2.0*float32(gi.giBorder[3])/float32(rc.rcHeight), 0.0)
-	vex[3][1] = 1.0
+	// One arithmetic for both axes, with the DIRECTION stated here because the
+	// axes do not run the same way: +1 is the widget's top and t=0 is the
+	// image's top, so y runs +1 -> -1 against tex's 0 -> glt_t.
+	//
+	// This held from the start until andoma movian 1d84a9a2c (2016-06-01,
+	// "glw: Add support for setting margin on all widgets"), which wrote the
+	// outer y edges as -1 and +1 -- the x convention -- while leaving rows 1
+	// and 2 descending. The result, -1, 1-2b/h, -1+2b/h, +1, is not ordered,
+	// so every horizontal quad built from it is inverted or degenerate and the
+	// top and bottom bands stop drawing.
+	glwImageBorderAxis(&vex[0], -1.0, gi.giBorder[0], gi.giBorder[2], 1.0, float32(rc.rcWidth))
+	glwImageBorderAxis(&vex[1], 1.0, gi.giBorder[1], gi.giBorder[3], -1.0, float32(rc.rcHeight))
 
 	for y := range 4 {
 		for x := range 4 {
-			glwRendererVtxPos(&gi.giGr, i, vex[x][0], vex[y][1], 0.0)
+			glwRendererVtxPos(&gi.giGr, i, vex[0][x], vex[1][y], 0.0)
 			glwRendererVtxSt(&gi.giGr, i, tex[x][0], tex[y][1])
 			i++
 		}
@@ -403,7 +434,7 @@ func settexcoord(gr *glwRenderer, c int, s0 float32, t0 float32,
 func glwImageLayoutAlphaEdges(gr *glwRoot, rc *glwRctx,
 	gi *GlwImage, glt *GlwLoadableTexture) {
 	var tex [4][2]float32
-	var vex [4][2]float32
+	var vex [2][4]float32
 
 	i := 0
 
@@ -417,19 +448,12 @@ func glwImageLayoutAlphaEdges(gr *glwRoot, rc *glwRctx,
 	tex[2][1] = glt.gltT - float32(gi.giAlphaEdge)/float32(glt.gltYs)
 	tex[3][1] = glt.gltT
 
-	vex[0][0] = -1.0
-	vex[1][0] = glwMin(-1.0+2.0*float32(gi.giAlphaEdge)/float32(rc.rcWidth), 0.0)
-	vex[2][0] = glwMax(1.0-2.0*float32(gi.giAlphaEdge)/float32(rc.rcWidth), 0.0)
-	vex[3][0] = 1.0
-
-	vex[0][1] = 1.0
-	vex[1][1] = glwMax(1.0-2.0*float32(gi.giAlphaEdge)/float32(rc.rcHeight), 0.0)
-	vex[2][1] = glwMin(-1.0+2.0*float32(gi.giAlphaEdge)/float32(rc.rcHeight), 0.0)
-	vex[3][1] = -1.0
+	glwImageBorderAxis(&vex[0], -1.0, int16(gi.giAlphaEdge), int16(gi.giAlphaEdge), 1.0, float32(rc.rcWidth))
+	glwImageBorderAxis(&vex[1], 1.0, int16(gi.giAlphaEdge), int16(gi.giAlphaEdge), -1.0, float32(rc.rcHeight))
 
 	for y := range 4 {
 		for x := range 4 {
-			glwRendererVtxPos(&gi.giGr, i, vex[x][0], vex[y][1], 0.0)
+			glwRendererVtxPos(&gi.giGr, i, vex[0][x], vex[1][y], 0.0)
 			settexcoord(&gi.giGr, i, tex[x][0], tex[y][1], gr, glt)
 			glwRendererVtxCol(&gi.giGr, i, 1, 1, 1, alphaborder[x][y])
 			i++
