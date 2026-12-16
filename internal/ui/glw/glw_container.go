@@ -746,7 +746,10 @@ func glwContainerYCallback(w *Glw, opaque any, signal glwSignal, extra any) int 
 // C: glw_container_z_callback
 func glwContainerZCallback(w *Glw, opaque any, signal glwSignal, extra any) int {
 	switch signal {
-	case glwSignalChildConstraintsChanged, glwSignalChildCreated:
+	// Hidden/unhidden are not in C's list: its stale copy is refreshed only by
+	// a later sibling constraint change (AniLibria release page).
+	case glwSignalChildConstraintsChanged, glwSignalChildCreated,
+		glwSignalChildHidden, glwSignalChildUnhidden:
 		return glwContainerZConstraints(w, nil)
 	case glwSignalChildDestroyed:
 		return glwContainerZConstraints(w, extra.(*Glw))
