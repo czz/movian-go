@@ -313,6 +313,8 @@ func Redirect(pm *propcore.PropManager, root *propcore.Prop, url string) {
 
 // navOpen0 opens a URL with specific parameters
 func navOpen0(nav *Navigator, url string, view string, itemModel *propcore.Prop, parentModel *propcore.Prop, how string, parentURL string) {
+	nav.ns.ts.Info("navigator", "Opening %s", url)
+
 	// Don't lock mutex here - let internal functions handle their own locking
 
 	// Create new page
