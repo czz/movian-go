@@ -44,6 +44,11 @@ func (ns *NavigatorSystem) SetTraceSystem(ts *trace.TraceSystem) {
 	ns.routeSystem.ts = ts
 }
 
+// SetDevPluginReloader injects the configured development-plugin reload action.
+func (ns *NavigatorSystem) SetDevPluginReloader(reload func()) {
+	ns.reloadDevPlugins = reload
+}
+
 // SetStore injects the htsmsg store (C: global htsmsg_store —
 // bookmarks persistence). Must run before navigators are created.
 func (ns *NavigatorSystem) SetStore(st *htsmsg.Store) { ns.store = st }
@@ -317,6 +322,8 @@ func (ns *NavigatorSystem) NavEventSinkProp() *propcore.Prop {
 // C: nav_fini (navigator.c:428-437) — iterates ALL navigators and closes
 // all pages in each.
 func (ns *NavigatorSystem) Fini() {
+	ns.reloadStopped.Store(true)
+
 	ns.navMutex.Lock()
 	defer ns.navMutex.Unlock()
 
