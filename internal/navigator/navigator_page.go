@@ -645,18 +645,6 @@ func navPageIconSet(opaque any, event propcore.EventType, args ...any) {
 	}
 }
 
-// reloadCurrentPage reloads the current page's data.
-//
-// C-canonical: nav_reload_current (navigator.c:862-874) calls
-// nav_reload_page(np) directly — NOT through the page's eventSink.
-func (ns *NavigatorSystem) reloadCurrentPage() {
-	nav := ns.currentNavigator()
-	if nav == nil {
-		return
-	}
-	navReloadCurrent(nav, nil)
-}
-
 // navReloadCurrent reloads the navigator's current page.
 // C: nav_reload_current (navigator.c:862-874).
 // Caller must NOT hold nav.mutex. Development-plugin reloads are serialized
