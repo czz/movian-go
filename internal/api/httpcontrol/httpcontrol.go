@@ -103,16 +103,15 @@ func (h *HTTPControlHandler) Action(hc *httpnet.HTTPConnection, remain string, o
 	if remain == "" {
 		return 404
 	}
-
 	if h.eventMgr != nil {
 		e := h.eventMgr.CreateActionStr(remain)
 		if e.Type == event.EVENT_ACTION_VECTOR {
 			// Route action events through the UI sink like a real
-			// keypress (glwInjectEvent → ui.eventSink): the widget
-			// tree gets them first, unconsumed events fall back to
-			// the root handler which re-dispatches to the global,
-			// media and navigator sinks.
-			e.Flags |= event.EventKeypress
+			// keypress (glwInjectEvent → ui.eventSink) when they
+			// represent navigation or user input, matching Buksa/movian's whitelist.
+			if httpActionIsKeypress(e) {
+				e.Flags |= event.EventKeypress
+			}
 			h.eventMgr.EventToUI(e)
 		} else {
 			// Dynamic actions and other event types keep the
@@ -121,6 +120,23 @@ func (h *HTTPControlHandler) Action(hc *httpnet.HTTPConnection, remain string, o
 		}
 	}
 	return 200
+}
+
+// httpActionIsKeypress matches the hc_action whitelist in Buksa/movian
+// (src/api/httpcontrol.c).
+func httpActionIsKeypress(e *event.Event) bool {
+	return e.IsAction(event.ACTION_UP) ||
+		e.IsAction(event.ACTION_DOWN) ||
+		e.IsAction(event.ACTION_LEFT) ||
+		e.IsAction(event.ACTION_RIGHT) ||
+		e.IsAction(event.ACTION_ACTIVATE) ||
+		e.IsAction(event.ACTION_NAV_BACK) ||
+		e.IsAction(event.ACTION_FOCUS_NEXT) ||
+		e.IsAction(event.ACTION_FOCUS_PREV) ||
+		e.IsAction(event.ACTION_PAGE_UP) ||
+		e.IsAction(event.ACTION_PAGE_DOWN) ||
+		e.IsAction(event.ACTION_TOP) ||
+		e.IsAction(event.ACTION_BOTTOM)
 }
 
 // UTF8 handles UTF-8 input requests

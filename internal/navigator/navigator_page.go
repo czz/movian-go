@@ -1,6 +1,7 @@
 package navigator
 
 import (
+	"runtime/debug"
 	"sync"
 
 	"github.com/czz/movian-go/internal/event"
@@ -644,33 +645,64 @@ func navPageIconSet(opaque any, event propcore.EventType, args ...any) {
 	}
 }
 
-// reloadCurrentPage reloads the current page's data.
-//
-// C-canonical: nav_reload_current (navigator.c:862-874) calls
-// nav_reload_page(np) directly — NOT through the page's eventSink.
-func (ns *NavigatorSystem) reloadCurrentPage() {
-	nav := ns.currentNavigator()
-	if nav == nil {
-		return
-	}
-	navReloadCurrent(nav)
-}
-
 // navReloadCurrent reloads the navigator's current page.
 // C: nav_reload_current (navigator.c:862-874).
-// Caller must NOT hold nav.mutex.
-func navReloadCurrent(nav *Navigator) {
+// Caller must NOT hold nav.mutex. Development-plugin reloads are serialized
+// off-thread; page mutation returns under nav.mutex after the plugin finishes.
+func navReloadCurrent(nav *Navigator, beforeReload func()) {
 	nav.mutex.Lock()
-	defer nav.mutex.Unlock()
-
 	np := nav.current
+	nav.mutex.Unlock()
 	if np == nil {
 		return
 	}
 
-	// C: nav_reload_page(np) — called directly.
-	// navReloadPage requires nav.mutex to be held.
-	navReloadPage(np)
+	if beforeReload == nil {
+		nav.mutex.Lock()
+		defer nav.mutex.Unlock()
+		if nav.current == np {
+			navReloadPage(np)
+		}
+		return
+	}
+
+	ns := nav.ns
+	if ns == nil {
+		return
+	}
+	if ns.reloadStopped.Load() {
+		return
+	}
+	ns.reloadWG.Add(1)
+
+	go navReloadWorker(ns, nav, np, beforeReload)
+}
+
+func navReloadWorker(ns *NavigatorSystem, nav *Navigator, np *NavPage, beforeReload func()) {
+	defer ns.reloadWG.Done()
+
+	operation := "development-plugin reload"
+	defer func() {
+		if r := recover(); r != nil {
+			ns.ts.Debug("NAV", "panic in %s: %v\n%s", operation, r, debug.Stack())
+		}
+	}()
+	func() {
+		ns.reloadPluginsMu.Lock()
+		defer ns.reloadPluginsMu.Unlock()
+
+		if !ns.reloadStopped.Load() {
+			beforeReload()
+		}
+	}()
+
+	operation = "page reload"
+	nav.mutex.Lock()
+	defer nav.mutex.Unlock()
+
+	if !ns.reloadStopped.Load() && nav.current == np {
+		navReloadPage(np)
+	}
 }
 
 // navReloadPage reloads a page by destroying its prop tree and re-opening

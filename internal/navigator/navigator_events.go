@@ -150,7 +150,7 @@ func (ns *NavigatorSystem) processNavEvent(nav *Navigator, e *event.Event) {
 		navOpen0(nav, "playqueue:", "", nil, nil, "", "")
 
 	case e.IsAction(event.ACTION_RELOAD_DATA):
-		navReloadCurrent(nav)
+		navReloadCurrent(nav, ns.reloadDevPlugins)
 
 	case e.Type == event.EVENT_OPENURL:
 		// C: nav_eventsink (navigator.c:936-941):

@@ -89,6 +89,11 @@ func wireNetwork(ctx *appContext, gc *gconf.T) {
 	// 25. plugins_init(gconf.devplugins) — C: plugins.c:1410-1447
 	// Synchronous setup: root props, repo config, dev plugins.
 	pluginManager := plugins.NewPluginManager(ctx.usageReporter, ctx.notifMgr, ctx.store)
+	if len(gc.DevPlugins) != 0 {
+		ctx.navSystem.SetDevPluginReloader(func() {
+			_ = plugins.ReloadDevPlugin(context.Background(), pluginManager)
+		})
+	}
 	pluginManager.SetTraceSystem(traceSystem)
 	pluginManager.SetPropPageManager(ctx.propPageManager)
 	pluginManager.SetPropManager(ctx.propManager)
@@ -138,7 +143,7 @@ func wireNetwork(ctx *appContext, gc *gconf.T) {
 	ctx.faManager.SetKeyringLookup(ctx.keyring.Lookup)
 	ctx.smbSys.SetKeyringLookup(ctx.keyring.Lookup)
 	// C: gconf.plugin_repo — --plugin-repo, consumed inside plugins_init
-	if err := plugins.Start(context.Background(), pluginManager, nil); err != nil {
+	if err := plugins.Start(context.Background(), pluginManager, gc.DevPlugins); err != nil {
 		traceSystem.Error("core", "Failed to initialize plugins: %v", err)
 	}
 
@@ -151,7 +156,7 @@ func wireNetwork(ctx *appContext, gc *gconf.T) {
 	// C: plugins_init loads dev plugins inline (plugins.c:1424-1443).
 	// Go: parseOpts collects them into gconf.DevPlugins.
 	for _, pluginPath := range ctx.gconf.DevPlugins {
-		if err := pluginManager.LoadPlugin(pluginPath, "dev", plugins.PluginLoadForce|plugins.PluginLoadByUser); err != nil {
+		if err := pluginManager.LoadPlugin(pluginPath, "dev", plugins.PluginLoadForce|plugins.PluginLoadDebug); err != nil {
 			// C: plugins.c:1437
 			traceSystem.Error("plugins", "Unable to load development plugin: %s\n%v", pluginPath, err)
 		} else {
