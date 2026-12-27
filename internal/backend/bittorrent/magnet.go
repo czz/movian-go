@@ -147,7 +147,8 @@ func (btg *BtGlobal) metainfoLoad(to *Torrent) (*misc.Buf, error) {
 		numPieces := 1 // Until we know better
 		metainfoSize := 0
 
-		for piece := range numPieces {
+		// Keep the condition live: range would capture numPieces before piece 0 updates it.
+		for piece := 0; piece < numPieces; piece++ {
 			maxActiveRequests := 1
 			pieceStart := arch.GetTS()
 			var mr *MetainfoRequest
@@ -264,7 +265,8 @@ func (btg *BtGlobal) metainfoLoad(to *Torrent) (*misc.Buf, error) {
 			var badSize bool
 
 			if piece == numPieces-1 {
-				badSize = mr.size != (metainfoSize & 16383)
+				// C's check rejects a valid full-size last piece (magnet.c:296-297).
+				badSize = mr.size != metainfoSize-piece*16384
 			} else {
 				badSize = mr.size != 16384
 			}
