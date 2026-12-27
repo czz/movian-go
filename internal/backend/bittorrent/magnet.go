@@ -135,6 +135,9 @@ func (btg *BtGlobal) magnetDestroyMetainfoRequests(list *metainfoRequestList) {
 	}
 }
 
+// Metadata sizes above libtorrent's default 30 MiB limit are rejected.
+const maxMagnetMetadataSize = 30 * 1024 * 1024
+
 // metainfoLoad — C: metainfo_load (magnet.c:166-335)
 func (btg *BtGlobal) metainfoLoad(to *Torrent) (*misc.Buf, error) {
 	// C: hts_mutex_assert(&bittorrent_mutex)
@@ -253,6 +256,13 @@ func (btg *BtGlobal) metainfoLoad(to *Torrent) (*misc.Buf, error) {
 
 				btg.magnetTrace(to, "Got first piece claiming total size %d",
 					metainfoSize)
+
+				if metainfoSize > maxMagnetMetadataSize {
+					p.extUtMetadata = 0
+					btg.magnetTrace(to, "Rejecting metadata size %d above limit %d",
+						metainfoSize, maxMagnetMetadataSize)
+					break
+				}
 
 				if r != nil {
 					r.Release()
