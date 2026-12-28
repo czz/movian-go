@@ -35,6 +35,7 @@ const (
 	jsonNotThis
 	jsonFail
 )
+const maxJSONDepth = 256
 
 // jsonNotThisType is the Go spelling of C's NOT_THIS_TYPE ((void *)-1).
 var jsonNotThisType = &struct{}{}
@@ -45,6 +46,7 @@ type jsonParser struct {
 	opaque  any
 	failpos int
 	failmsg string
+	depth   int
 }
 
 // jsonSkipSpace — C: while(*s > 0 && *s < 33) s++
@@ -62,9 +64,11 @@ func (p *jsonParser) strReadChar(pos int) (int, int) {
 		return -1, pos
 	}
 	if p.s[pos] != '\\' {
-		b := []byte(p.s[pos:])
+		end := min(pos+8, len(p.s))
+		var buf [8]byte
+		b := buf[:copy(buf[:], p.s[pos:end])]
 		v := Utf8Get(&b)
-		return v, len(p.s) - len(b)
+		return v, end - len(b)
 	}
 	pos++
 	npos := pos + 1
@@ -97,7 +101,7 @@ func (p *jsonParser) strReadChar(pos int) (int, int) {
 			case c >= 'a' && c <= 'f':
 				v |= int(c-'a') + 10
 			case c >= 'A' && c <= 'F':
-				v |= int(c-'F') + 10
+				v |= int(c-'A') + 10
 			default:
 				return -2, pos
 			}
@@ -154,6 +158,13 @@ func (p *jsonParser) parseMap(pos int) (any, int, int) {
 	if pos >= len(p.s) || p.s[pos] != '{' {
 		return jsonNotThisType, pos, jsonNotThis
 	}
+	if p.depth >= maxJSONDepth {
+		p.failmsg = "Maximum JSON nesting depth exceeded"
+		p.failpos = pos
+		return nil, pos, jsonFail
+	}
+	p.depth++
+	defer func() { p.depth-- }()
 	pos++
 	r := p.jd.CreateMap(p.opaque)
 
@@ -210,6 +221,13 @@ func (p *jsonParser) parseList(pos int) (any, int, int) {
 	if pos >= len(p.s) || p.s[pos] != '[' {
 		return jsonNotThisType, pos, jsonNotThis
 	}
+	if p.depth >= maxJSONDepth {
+		p.failmsg = "Maximum JSON nesting depth exceeded"
+		p.failpos = pos
+		return nil, pos, jsonFail
+	}
+	p.depth++
+	defer func() { p.depth-- }()
 	pos++
 	r := p.jd.CreateList(p.opaque)
 
