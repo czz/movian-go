@@ -336,7 +336,7 @@ func ppcConnected(aux any, err string) {
 		return
 	}
 	ppc.handshakeTimer.ArmDeltaSec(10)
-	req := "GET /api/mgpp HTTP/1.1\r\n" +
+	req := "GET /api/stpp HTTP/1.1\r\n" +
 		"Connection: Upgrade\r\n" +
 		"Upgrade: websocket\r\n" +
 		"Sec-WebSocket-Key: 1\r\n" +
