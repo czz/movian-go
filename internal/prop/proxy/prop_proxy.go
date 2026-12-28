@@ -1290,24 +1290,12 @@ func (ppc *ProxyConnection) ProxyDestroy(p *propcore.Prop) {
 // Serializes the event onto the wire; unsupported types are dropped with
 // a diagnostic (C: "Can't serialize event %d").
 func (ppc *ProxyConnection) ProxySendExtEvent(p *propcore.Prop, e propcore.ExtEvent) {
-	var et event.EventType
-	var base *event.Event
-	switch v := e.(type) {
-	case *event.Event:
-		et, base = v.Type, v
-	case *event.EventActionVector:
-		et, base = v.Type, &v.Event
-	case *event.EventPayload:
-		et, base = v.Type, &v.Event
-	case *event.EventOpenURL:
-		et, base = v.Type, &v.Event
-	case *event.EventPlayTrack:
-		et, base = v.Type, &v.Event
-	case *event.EventSelectTrack:
-		et, base = v.Type, &v.Event
-	default:
+	concrete := event.ConcreteOf(e)
+	base := event.BaseEvent(concrete)
+	if base == nil {
 		return
 	}
+	et := base.Type
 
 	var q misc.HtsbufQueue
 	q.HtsbufQueueSetup(0)
@@ -1392,10 +1380,14 @@ func (ppc *ProxyConnection) ProxySendExtEvent(p *propcore.Prop, e propcore.ExtEv
 		// C: event_playtrack_t — flags + track + source + mode
 		var track, source *propcore.Prop
 		var mode int
-		if v, ok := e.(*event.EventPlayTrack); ok {
+		if v, ok := concrete.(*event.EventPlayTrack); ok {
 			track, _ = v.Track.(*propcore.Prop)
 			source, _ = v.Source.(*propcore.Prop)
 			mode = v.Mode
+		} else if base.PlayTrack != nil {
+			track, _ = base.PlayTrack.Track.(*propcore.Prop)
+			source, _ = base.PlayTrack.Source.(*propcore.Prop)
+			mode = base.PlayTrack.Mode
 		}
 		var flags byte
 		if source != nil {
@@ -1413,7 +1405,7 @@ func (ppc *ProxyConnection) ProxySendExtEvent(p *propcore.Prop, e propcore.ExtEv
 		// C: event_select_track_t — manual byte + id string
 		var manual bool
 		var id string
-		if v, ok := e.(*event.EventSelectTrack); ok {
+		if v, ok := concrete.(*event.EventSelectTrack); ok {
 			manual, id = v.Manual, v.ID
 		}
 		if manual {
