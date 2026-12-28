@@ -145,10 +145,11 @@ type ProxyConnection struct {
 	httpState int              // C: ppc_http_state
 	ws        wsState          // C: ppc_ws
 
-	subs     []*propcore.Subscription                             // C: ppc_subs (LIST)
-	subTally int                                                  // C: ppc_subscription_tally
-	subTrees map[*propcore.Subscription]map[uint32]*propcore.Prop // C: s->hps_prop_tree
-	meta     map[*propcore.Prop]*proxyMeta                        // per-prop bookkeeping
+	subs       []*propcore.Subscription                             // C: ppc_subs (LIST)
+	subTally   int                                                  // C: ppc_subscription_tally
+	subTrees   map[*propcore.Subscription]map[uint32]*propcore.Prop // C: s->hps_prop_tree
+	subTargets map[*propcore.Subscription]*propcore.Prop            // local prop receiving this subscription's notifications
+	meta       map[*propcore.Prop]*proxyMeta                        // per-prop bookkeeping
 
 	imageCond      *sync.Cond   // C: ppc_image_cond (bound to ppc.mu)
 	imageReqs      []*imageReq  // C: ppc_image_requests
@@ -166,6 +167,7 @@ func NewProxyConnection(aio *asyncio.AsyncIO, url string, status *propcore.Prop)
 	ppc.handshakeTimer.Setup(aio, ppcHandshakeTimeout, ppc)
 	ppc.outq.HtsbufQueueSetup(0)
 	ppc.subTrees = make(map[*propcore.Subscription]map[uint32]*propcore.Prop)
+	ppc.subTargets = make(map[*propcore.Subscription]*propcore.Prop)
 	ppc.meta = make(map[*propcore.Prop]*proxyMeta)
 
 	hostname := make([]byte, 256)
@@ -796,7 +798,7 @@ func (ppc *ProxyConnection) wsInputNotify(data []byte) {
 		if p != nil {
 			victims = append(victims, p)
 		}
-		notify(propcore.EventDelChild, p, s.GetValueProp())
+		notify(propcore.EventDelChild, p, ppc.notificationTargetLocked(s))
 
 	case MGPPMoveChild:
 		if len(data) < 4 {
@@ -809,7 +811,7 @@ func (ppc *ProxyConnection) wsInputNotify(data []byte) {
 		}
 		// C: PROP_MOVE_CHILD with hpn_prop + hpn_prop_extra — Go
 		// convention: prop = moved child, args = (parent, before).
-		notify(propcore.EventMoveChild, p, s.GetValueProp(), before)
+		notify(propcore.EventMoveChild, p, ppc.notificationTargetLocked(s), before)
 
 	case MGPPSelectChild:
 		if len(data) != 4 {
@@ -818,23 +820,25 @@ func (ppc *ProxyConnection) wsInputNotify(data []byte) {
 		p := ppc.findPropOnSubLocked(s, rd32LE(data))
 		// Track selection on the subscribed dir so local receivers
 		// computing PROP_ADD_SELECTED flags see consistent state.
-		if vp := s.GetValueProp(); vp != nil {
-			vp.SetSelectedChild(p)
+		parent := ppc.notificationTargetLocked(s)
+		if parent != nil {
+			parent.SetSelectedChild(p)
 		}
-		notify(propcore.EventSelectChild, p, s.GetValueProp())
+		notify(propcore.EventSelectChild, p, parent)
 
 	case MGPPAddChildSelected:
 		if len(data) != 4 {
 			break
 		}
 		p := ppc.propProxyMake(rd32LE(data), s, nil, nil)
-		if vp := s.GetValueProp(); vp != nil {
-			vp.SetSelectedChild(p)
+		parent := ppc.notificationTargetLocked(s)
+		if parent != nil {
+			parent.SetSelectedChild(p)
 		}
 		// C: PROP_ADD_CHILD with hpn_flags = PROP_ADD_SELECTED — Go
 		// receivers recompute the flag from parent.selectedChild, so the
 		// selectedChild assignment above carries the flag semantics.
-		notify(propcore.EventAddChild, p, s.GetValueProp())
+		notify(propcore.EventAddChild, p, parent)
 
 	case MGPPValueProp:
 		if len(data) != 4 {
@@ -962,6 +966,16 @@ func (ppc *ProxyConnection) findPropOnSubLocked(s *propcore.Subscription, id uin
 	return nil
 }
 
+// notificationTargetLocked returns the local property subscribed through
+// s when the server has not supplied a separate value property.
+// Must be called with ppc.mu held.
+func (ppc *ProxyConnection) notificationTargetLocked(s *propcore.Subscription) *propcore.Prop {
+	if value := s.GetValueProp(); value != nil {
+		return value
+	}
+	return ppc.subTargets[s]
+}
+
 // collectPropsOnSubLocked detaches all props from the sub's tree
 // (C: ppc_destroy_props_on_sub's RB_REMOVE loop) and appends them to
 // victims for the caller to Destroy0 after releasing ppc.mu
@@ -991,6 +1005,10 @@ func (ppc *ProxyConnection) ProxySubscribe(s *propcore.Subscription, value *prop
 	s.SetValueProp(nil)
 	ppc.subs = slices.Insert(ppc.subs, 0, s)
 	ppc.subTrees[s] = make(map[uint32]*propcore.Prop)
+	if ppc.subTargets == nil {
+		ppc.subTargets = make(map[*propcore.Subscription]*propcore.Prop)
+	}
+	ppc.subTargets[s] = value
 
 	ppc.subTally++
 	s.SetProxySubID(uint32(ppc.subTally))
@@ -1030,6 +1048,7 @@ func (ppc *ProxyConnection) ProxyUnsubscribe(s *propcore.Subscription) {
 	ppc.mu.Lock()
 	victims := ppc.collectPropsOnSubLocked(s, nil)
 	delete(ppc.subTrees, s)
+	delete(ppc.subTargets, s)
 	for i, x := range ppc.subs {
 		if x == s {
 			ppc.subs = slices.Delete(ppc.subs, i, i+1)
