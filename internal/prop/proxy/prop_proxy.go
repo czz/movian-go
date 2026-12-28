@@ -1175,15 +1175,6 @@ func (ppc *ProxyConnection) ProxySetInt(p *propcore.Prop, v int) {
 	ppc.sendQueue(&q)
 }
 
-// ProxySetURI — C has NO prop_proxy_set_uri: prop_set_uri on a PROP_PROXY
-// prop takes the normal local path (a type-corrupting quirk). Go routes
-// URIValue through the ProxySetter iface, so we send the defined
-// STPP_SET_URI wire op instead (documented divergence — the least-bad
-// semantic; the C quirk silently corrupts the proxy prop's type).
-// C: there is no prop_proxy_set_uri — prop_set_uri_exl on a PROP_PROXY is
-// refused by prop_clean (prop_core.c:1843), so no URI set ever reaches
-// the wire.
-
 // ProxySetVoid is C's prop_proxy_set_void (prop_proxy.c:1406-1414).
 func (ppc *ProxyConnection) ProxySetVoid(p *propcore.Prop) {
 	var q misc.HtsbufQueue

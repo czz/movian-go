@@ -39,26 +39,19 @@ func mgppHandleBinaryUnsub(mgpp *Mgpp, data []byte) error {
 	return mgppCmdUnsub(mgpp, id)
 }
 
-// mgppHandleBinarySet handles set command in binary mode
+// mgppHandleBinarySet handles the C STPP_CMD_SET layout:
+// [propRef(4), nameVector, setType(1), payload...].
 func mgppHandleBinarySet(mgpp *Mgpp, data []byte) error {
-	if len(data) < 6 {
+	propPtr, rest, err := mgppDecodePropRef(mgpp, data)
+	if err != nil {
+		return err
+	}
+	if len(rest) < 1 {
 		return fmt.Errorf("set data too short")
 	}
 
-	propRef := int(binary.LittleEndian.Uint32(data[0:4]))
-	setType := data[4]
-	payload := data[5:]
-
-	p := mgppResolvePropRef(mgpp, propRef)
-	if p == nil {
-		return fmt.Errorf("property reference %d not found", propRef)
-	}
-
-	propPtr, ok := p.(*prop.Prop)
-	if !ok {
-		return fmt.Errorf("invalid property type")
-	}
-
+	setType := rest[0]
+	payload := rest[1:]
 	switch setType {
 	case MGPPSetInt:
 		if len(payload) != 4 {
@@ -85,20 +78,8 @@ func mgppHandleBinarySet(mgpp *Mgpp, data []byte) error {
 	case MGPPSetVoid:
 		mgpp.pm.SetVoidEx(propPtr, nil)
 
-	case MGPPSetDir:
-		// Set dir - mark as directory type
-		mgpp.pm.MakeDir(propPtr)
-		return nil
-
-	case MGPPSetURI:
-		if len(payload) == 0 {
-			return fmt.Errorf("set URI requires data")
-		}
-		uri := string(payload)
-		// C stpp_cmd_set does NOT handle URI sets from client (only int/string/float).
-		// This is a Go-only extension. Pass uri as both title and url for
-		// backward compatibility with existing Go STPP clients.
-		mgpp.pm.SetURIEx(propPtr, nil, uri, uri)
+	case MGPPToggleInt:
+		mgpp.pm.ToggleInt(propPtr)
 
 	default:
 		return fmt.Errorf("unknown set type: %d", setType)
@@ -107,79 +88,129 @@ func mgppHandleBinarySet(mgpp *Mgpp, data []byte) error {
 	return nil
 }
 
-// mgppHandleBinaryEvent handles event command in binary mode
+// mgppHandleBinaryEvent handles the C STPP_CMD_EVENT layout:
+// [propRef(4), nameVector, eventType(1), eventData...].
 func mgppHandleBinaryEvent(mgpp *Mgpp, data []byte) error {
-	if len(data) < 8 {
+	propPtr, rest, err := mgppDecodePropRef(mgpp, data)
+	if err != nil {
+		return err
+	}
+	if len(rest) < 1 {
 		return fmt.Errorf("event data too short")
 	}
 
-	// Parse: [propRef(4), eventType(4), eventData...]
-	propRef := int(binary.LittleEndian.Uint32(data[0:4]))
-	eventType := int(binary.LittleEndian.Uint32(data[4:8]))
-	eventData := data[8:]
-
-	p := mgppResolvePropRef(mgpp, propRef)
-	if p == nil {
-		return fmt.Errorf("property reference %d not found", propRef)
-	}
-
+	eventType := event.EventType(rest[0])
+	eventData := rest[1:]
 	em := event.NewEventManager(mgpp.pm)
 
 	switch eventType {
-	case int(event.EVENT_ACTION_VECTOR):
-		// Decode string vector and convert to actions
-		actions := mgppDecodeStringVector(eventData, mgpp.pm)
+	case event.EVENT_ACTION_VECTOR:
+		actions := mgppDecodeStringVector(eventData, em)
 		if len(actions) > 0 {
 			e := em.CreateActionMulti(actions)
-			em.Dispatch(&e.Event)
+			mgpp.pm.SendExtEvent(propPtr, event.BaseEvent(e))
+			e.Release()
 		}
 
-	case int(event.EVENT_OPENURL):
+	case event.EVENT_OPENURL:
 		if len(eventData) < 1 {
 			return fmt.Errorf("openurl data too short")
 		}
 		flags := eventData[0]
 		eventData = eventData[1:]
+		if flags == 0 {
+			return nil
+		}
 
 		args := &event.EventOpenURLArgs{}
-
 		if flags&0x01 != 0 {
-			args.URL, eventData = mgppDecodeString(eventData)
+			args.URL, eventData, err = mgppDecodeString(eventData)
+			if err != nil {
+				return fmt.Errorf("openurl URL: %w", err)
+			}
 		}
 		if flags&0x02 != 0 {
-			args.View, eventData = mgppDecodeString(eventData)
+			args.View, eventData, err = mgppDecodeString(eventData)
+			if err != nil {
+				return fmt.Errorf("openurl view: %w", err)
+			}
 		}
 		if flags&0x04 != 0 {
-			if len(eventData) < 4 {
-				return fmt.Errorf("openurl item model reference too short")
+			args.ItemModel, eventData, err = mgppDecodePropRef(mgpp, eventData)
+			if err != nil {
+				return fmt.Errorf("openurl item model: %w", err)
 			}
-			itemRef := int(binary.LittleEndian.Uint32(eventData[0:4]))
-			ip := mgppResolvePropRef(mgpp, itemRef)
-			if ip != nil {
-				args.ItemModel = ip
-			}
-			eventData = eventData[4:]
 		}
 		if flags&0x08 != 0 {
-			if len(eventData) < 4 {
-				return fmt.Errorf("openurl parent model reference too short")
+			args.ParentModel, eventData, err = mgppDecodePropRef(mgpp, eventData)
+			if err != nil {
+				return fmt.Errorf("openurl parent model: %w", err)
 			}
-			parentRef := int(binary.LittleEndian.Uint32(eventData[0:4]))
-			pp := mgppResolvePropRef(mgpp, parentRef)
-			if pp != nil {
-				args.ParentModel = pp
-			}
-			eventData = eventData[4:]
 		}
 		if flags&0x10 != 0 {
-			args.How, eventData = mgppDecodeString(eventData)
+			args.How, eventData, err = mgppDecodeString(eventData)
+			if err != nil {
+				return fmt.Errorf("openurl how: %w", err)
+			}
 		}
 		if flags&0x20 != 0 {
-			args.ParentURL, eventData = mgppDecodeString(eventData)
+			args.ParentURL, eventData, err = mgppDecodeString(eventData)
+			if err != nil {
+				return fmt.Errorf("openurl parent URL: %w", err)
+			}
 		}
 
 		e := em.CreateOpenURLArgs(args)
-		em.Dispatch(&e.Event)
+		mgpp.pm.SendExtEvent(propPtr, event.BaseEvent(e))
+		e.Release()
+
+	case event.EVENT_PLAYTRACK:
+		if len(eventData) < 1 {
+			return fmt.Errorf("playtrack data too short")
+		}
+		flags := eventData[0]
+		eventData = eventData[1:]
+		track, rest, err := mgppDecodePropRef(mgpp, eventData)
+		if err != nil {
+			return fmt.Errorf("playtrack track: %w", err)
+		}
+		eventData = rest
+		var source *prop.Prop
+		sourceResolved := true
+		if flags&0x01 != 0 {
+			source, eventData, err = mgppDecodePropRef(mgpp, eventData)
+			if err != nil {
+				// C dispatches PLAYTRACK with a NULL source when the
+				// optional source reference cannot be resolved.
+				source = nil
+				sourceResolved = false
+			}
+		}
+		mode := 0
+		if sourceResolved && len(eventData) > 0 {
+			mode = int(eventData[0])
+		}
+		e := em.CreatePlayTrack(track, source, mode)
+		mgpp.pm.SendExtEvent(propPtr, event.BaseEvent(e))
+		e.Release()
+
+	case event.EVENT_DYNAMIC_ACTION:
+		e := em.CreateActionStr(string(eventData))
+		mgpp.pm.SendExtEvent(propPtr, e)
+		e.Release()
+
+	case event.EVENT_SELECT_AUDIO_TRACK, event.EVENT_SELECT_SUBTITLE_TRACK:
+		if len(eventData) < 1 {
+			return fmt.Errorf("select track data too short")
+		}
+		manual := eventData[0]&0x01 != 0
+		id, _, err := mgppDecodeString(eventData[1:])
+		if err != nil {
+			return fmt.Errorf("select track id: %w", err)
+		}
+		e := em.CreateSelectTrack(id, eventType, manual)
+		mgpp.pm.SendExtEvent(propPtr, event.BaseEvent(e))
+		e.Release()
 
 	default:
 		return fmt.Errorf("unsupported event type: %d", eventType)
@@ -188,47 +219,48 @@ func mgppHandleBinaryEvent(mgpp *Mgpp, data []byte) error {
 	return nil
 }
 
-// mgppDecodeStringVector decodes a string vector from binary data
-func mgppDecodeStringVector(data []byte, pm *prop.PropManager) []event.ActionType {
+// mgppDecodeStringVector decodes C's one-byte-length action string vector.
+func mgppDecodeStringVector(data []byte, em *event.EventManager) []event.ActionType {
 	var actions []event.ActionType
-	offset := 0
-	em := event.NewEventManager(pm)
 
-	for count := 0; offset < len(data) && count < mgppMaxSetPathComponents; count++ {
-		if offset+4 > len(data) {
+	for count := 0; len(data) > 0 && count < mgppMaxSetPathComponents; count++ {
+		strLen := int(data[0])
+		data = data[1:]
+		if strLen == 0 {
 			break
 		}
-		strLen := uint64(binary.LittleEndian.Uint32(data[offset : offset+4]))
-		offset += 4
-
-		if strLen > uint64(len(data)-offset) {
-			break
+		if strLen > len(data) {
+			return nil
 		}
-		end := offset + int(strLen)
-		str := string(data[offset:end])
-		offset = end
-
-		action := em.ActionStr2Code(str)
+		action := em.ActionStr2Code(string(data[:strLen]))
 		if action != event.ACTION_invalid {
 			actions = append(actions, action)
 		}
+		data = data[strLen:]
 	}
 
 	return actions
 }
 
-// mgppDecodeString decodes a string from binary data
-func mgppDecodeString(data []byte) (string, []byte) {
-	if len(data) < 4 {
-		return "", data
+// mgppDecodeString decodes a C length-prefixed string from binary data.
+func mgppDecodeString(data []byte) (string, []byte, error) {
+	if len(data) == 0 {
+		return "", data, fmt.Errorf("string length prefix is truncated")
 	}
-	strLen := uint64(binary.LittleEndian.Uint32(data[0:4]))
-	if strLen > uint64(len(data)-4) {
-		return "", data
+	prefixLen := 1
+	strLen := uint64(data[0])
+	if data[0] == 0xff {
+		prefixLen = 5
+		if len(data) < prefixLen {
+			return "", data, fmt.Errorf("extended string length prefix is truncated")
+		}
+		strLen = uint64(binary.LittleEndian.Uint32(data[1:5]))
 	}
-	end := 4 + int(strLen)
-	str := string(data[4:end])
-	return str, data[end:]
+	if strLen > uint64(len(data)-prefixLen) {
+		return "", data, fmt.Errorf("string length %d exceeds %d bytes", strLen, len(data)-prefixLen)
+	}
+	end := prefixLen + int(strLen)
+	return string(data[prefixLen:end]), data[end:], nil
 }
 
 // mgppHandleBinaryReqMove handles req_move command in binary mode
@@ -289,25 +321,18 @@ func mgppHandleBinaryWantMoreChilds(mgpp *Mgpp, data []byte) error {
 	return nil
 }
 
-// mgppHandleBinarySelect handles select command in binary mode
+// mgppHandleBinarySelect handles the C STPP_CMD_SELECT layout:
+// [propRef(4), nameVector].
 func mgppHandleBinarySelect(mgpp *Mgpp, data []byte) error {
-	if len(data) < 4 {
-		return fmt.Errorf("select data too short")
+	propPtr, rest, err := mgppDecodePropRef(mgpp, data)
+	if err != nil {
+		return err
+	}
+	if len(rest) != 0 {
+		return fmt.Errorf("select data has %d trailing bytes", len(rest))
 	}
 
-	propRef := int(binary.LittleEndian.Uint32(data[0:4]))
-	p := mgppResolvePropRef(mgpp, propRef)
-	if p == nil {
-		return fmt.Errorf("property reference %d not found", propRef)
-	}
-
-	propPtr, ok := p.(*prop.Prop)
-	if !ok {
-		return fmt.Errorf("invalid property type")
-	}
-
-	// Select property
-	mgpp.pm.SelectChild(propPtr, "")
+	mgpp.pm.SelectChildProp(propPtr, nil)
 	return nil
 }
 
@@ -665,6 +690,52 @@ func mgppSubBinary(sub *MgppSubscription, event any, args ...any) {
 	buf[0] = MGPPCmdNotify
 	binary.LittleEndian.PutUint32(buf[2:], sub.ID)
 	hc.WebSocketSend(2, buf, len(buf))
+}
+
+// mgppDecodePropRef resolves a C STPP property reference, including its
+// trailing one-byte-length name vector, and returns the unconsumed payload.
+func mgppDecodePropRef(mgpp *Mgpp, data []byte) (*prop.Prop, []byte, error) {
+	if len(data) < 4 {
+		return nil, nil, fmt.Errorf("property reference too short")
+	}
+	propRef := int(binary.LittleEndian.Uint32(data[:4]))
+	ref := mgppResolvePropRef(mgpp, propRef)
+	if ref == nil {
+		return nil, nil, fmt.Errorf("property reference %d not found", propRef)
+	}
+	propPtr, ok := ref.(*prop.Prop)
+	if !ok {
+		return nil, nil, fmt.Errorf("invalid property type")
+	}
+
+	data = data[4:]
+	components := make([]string, 0, 4)
+	for {
+		if len(data) == 0 {
+			return nil, nil, fmt.Errorf("property reference name vector is unterminated")
+		}
+		length := int(data[0])
+		data = data[1:]
+		if length == 0 {
+			break
+		}
+		if length > len(data) {
+			return nil, nil, fmt.Errorf("property reference component length %d exceeds %d bytes", length, len(data))
+		}
+		if len(components) >= mgppMaxSetPathComponents {
+			return nil, nil, fmt.Errorf("property reference path exceeds %d components", mgppMaxSetPathComponents)
+		}
+		components = append(components, string(data[:length]))
+		data = data[length:]
+	}
+
+	if len(components) != 0 {
+		propPtr = propPtr.ResolvePathNoIndex(components, true)
+		if propPtr == nil {
+			return nil, nil, fmt.Errorf("property reference path %v not found", components)
+		}
+	}
+	return propPtr, data, nil
 }
 
 // decodeStringVector decodes a string vector from binary data
