@@ -42,24 +42,28 @@ type esWebsocketClient struct {
 
 	protocol string // C: char *ewc_protocol
 
-	outq bytes.Buffer // C: htsbuf_queue_t ewc_outq
-	inq  bytes.Buffer // C: input queue — asyncio read side feeds it
+	inq bytes.Buffer // C: input queue — asyncio read side feeds it
 
 	ws wspkg.WebSocketState // C: websocket_state_t ewc_ws
 
 	dnsLookup *asyncio.DNSReq // C: asyncio_dns_req_t *ewc_dns_lookup
+	dnsRef    bool
 
 	state int // C: int ewc_state (EWC_*)
 
-	httpLineCnt int    // C: int ewc_http_linecnt
-	httpStatus  int    // C: int ewc_http_status
-	statusStr   string // C: char *ewc_status_str
+	httpLineCnt     int // C: int ewc_http_linecnt
+	httpHeaderBytes int
+	httpStatus      int    // C: int ewc_http_status
+	statusStr       string // C: char *ewc_status_str
 
 	timer asyncio.Timer // C: asyncio_timer_t ewc_timer
 
 	alive bool // C: int ewc_alive
 
-	maskGen *misc.Prng // Go-side prng for ws.MaskGen
+	closeReceived bool
+	closeStatus   int
+	closeMessage  string
+	connectionRef bool
 }
 
 // C: EWC_* states
@@ -203,22 +207,26 @@ func esWebsocketClientNetDestroy(aux any) {
 
 	if ewc.dnsLookup != nil {
 		ewc.dnsLookup.Cancel()
-		EsResourceRelease(&ewc.super) // DNS lookup held a refcount
 		ewc.dnsLookup = nil
 	}
+	if ewc.dnsRef {
+		ewc.dnsRef = false
+		EsResourceRelease(&ewc.super) // DNS lookup held a refcount
+	}
+	if ewc.connectionRef {
+		ewc.connectionRef = false
+		EsResourceRelease(&ewc.super) // connection attempt held a refcount
+	}
 
+	ewc.state = ewcClosed
 	ewc.timer.Disarm()
 
 	ewc.ws.Packet = nil
-
-	ewc.outq.Reset()
 
 	if ewc.tlsctx != nil {
 		// C: asyncio_ssl_free(ewc->ewc_tlsctx) — Go GC's the tls.Config
 		ewc.tlsctx = nil
 	}
-
-	EsResourceRelease(&ewc.super)
 }
 
 // ---------------------------------------------------------------------------
@@ -229,7 +237,7 @@ func esWebsocketClientSendTaskFn(aux any) {
 	t := aux.(*esWebsocketClientXferTask)
 	ewc := t.ewc
 
-	if ewc.connection != nil {
+	if ewc.connection != nil && ewc.state == ewcConnected {
 		var q bytes.Buffer
 		wspkg.WebSocketAppend(&q, t.opcode, t.buf, t.bufsize, &ewc.ws)
 		ewcSendq(ewc.connection, &q, 0)
@@ -251,10 +259,25 @@ func ewcSendq(af *asyncio.AsyncIOFD, q *bytes.Buffer, cork int) {
 // C: es_websocket_client_destroy / info / finalizer (es_websocket.c:286-330)
 // ---------------------------------------------------------------------------
 
+func esWebsocketClientDestroyTask(aux any) {
+	ewc := aux.(*esWebsocketClient)
+	if ewc.state == ewcConnected && ewc.connection != nil {
+		payload := []byte{0x03, 0xe8} // normal closure (1000)
+		var q bytes.Buffer
+		wspkg.WebSocketAppend(&q, wspkg.WSOpcodeClose, payload, len(payload), &ewc.ws)
+		ewcSendq(ewc.connection, &q, 0)
+		ewc.state = ewcClosing
+		ewc.timer.ArmDeltaSec(1)
+	} else if ewc.state != ewcClosing {
+		esWebsocketClientNetDestroy(ewc)
+	}
+	EsResourceRelease(&ewc.super) // release the destroy task's retain
+}
+
 func esWebsocketClientDestroy(eres *ESResource) {
 	ewc := eres.Data.(*esWebsocketClient)
 	EsResourceRetain(eres)
-	esEnv.asyncIO.RunTask(esWebsocketClientNetDestroy, eres.Data)
+	esEnv.asyncIO.RunTask(esWebsocketClientDestroyTask, eres.Data)
 
 	EsRootUnregister(eres.erCtx.ecGaf, ewc)
 	EsResourceUnlink(eres)
@@ -287,6 +310,9 @@ var esResourceWebsocketClient = &ESResourceClass{
 
 func esWebsocketClientInputWs(opaque any, opcode int, data []byte, l int) {
 	ewc := opaque.(*esWebsocketClient)
+	if ewc.closeReceived {
+		return
+	}
 
 	switch opcode {
 	case 1, 2: // Text / Binary
@@ -300,10 +326,27 @@ func esWebsocketClientInputWs(opaque any, opcode int, data []byte, l int) {
 
 		esEnv.tasks.RunInGroup(esWebsocketClientInputTaskFn, t, ewc.taskGroup)
 
-	case 9: // PING -> Send PONG
+	case wspkg.WSOpcodeClose:
+		ewc.closeReceived = true
+		ewc.closeStatus = wspkg.WSStatusNoStatusReceived
+		closeData := data[:l]
+		if l == 1 {
+			ewc.closeStatus = wspkg.WSStatusProtocolError
+			ewc.closeMessage = "invalid close frame"
+			closeData = []byte{0x03, 0xea}
+		} else if l >= 2 {
+			ewc.closeStatus = int(data[0])<<8 | int(data[1])
+			ewc.closeMessage = string(data[2:l])
+		}
+		if ewc.connection != nil {
+			var q bytes.Buffer
+			wspkg.WebSocketAppend(&q, wspkg.WSOpcodeClose, closeData, len(closeData), &ewc.ws)
+			ewcSendq(ewc.connection, &q, 0)
+		}
+
+	case 9: // PING -> Send masked PONG
 		var q bytes.Buffer
-		wspkg.WebSocketAppendHdr(&q, 10, l, nil)
-		q.Write(data[:l])
+		wspkg.WebSocketAppend(&q, wspkg.WSOpcodePong, data[:l], l, &ewc.ws)
 		ewcSendq(ewc.connection, &q, 0)
 
 	case 10:
@@ -317,17 +360,29 @@ func esWebsocketClientInputWs(opaque any, opcode int, data []byte, l int) {
 
 func esWebsocketClientInputHttp(ewc *esWebsocketClient, q *bytes.Buffer) int {
 	for {
-		line := httpReadLineQ(q)
+		remaining := 64*1024 - ewc.httpHeaderBytes
+		line, tooLarge := httpReadLineQ(q, remaining)
+		if tooLarge {
+			return -1
+		}
 		if line == nil {
+			if q.Len() > remaining {
+				return -1
+			}
 			return 0
 		}
 		l := *line
+		ewc.httpHeaderBytes += len(l) + 2
 		if ewc.httpLineCnt == 0 {
 			if !strings.HasPrefix(l, "HTTP/1.1 ") {
 				return -1
 			}
 			ewc.statusStr = l[9:]
-			ewc.httpStatus, _ = strconv.Atoi(strings.Fields(l[9:])[0])
+			fields := strings.Fields(l[9:])
+			if len(fields) == 0 {
+				return -1
+			}
+			ewc.httpStatus, _ = strconv.Atoi(fields[0])
 		} else if l == "" {
 			// Last line
 			if ewc.httpStatus == 101 {
@@ -347,17 +402,20 @@ func esWebsocketClientInputHttp(ewc *esWebsocketClient, q *bytes.Buffer) int {
 	}
 }
 
-// httpReadLineQ — C: http_read_line(q) over a byte queue. Returns nil when
-// the buffer holds no complete line (C: NULL), or a line without CRLF.
-func httpReadLineQ(q *bytes.Buffer) *string {
+// httpReadLineQ — C: http_read_line(q) over a byte queue. A line exceeding
+// max bytes is rejected before converting its contents to a Go string.
+func httpReadLineQ(q *bytes.Buffer, max int) (*string, bool) {
 	b := q.Bytes()
 	i := bytes.Index(b, []byte("\r\n"))
 	if i < 0 {
-		return nil
+		return nil, false
+	}
+	if i+2 > max {
+		return nil, true
 	}
 	s := string(b[:i])
 	q.Next(i + 2)
-	return &s
+	return &s, false
 }
 
 // ---------------------------------------------------------------------------
@@ -366,6 +424,9 @@ func httpReadLineQ(q *bytes.Buffer) *string {
 
 func esWebsocketClientInput(opaque any, data []byte) {
 	ewc := opaque.(*esWebsocketClient)
+	if ewc.state == ewcClosing || ewc.state == ewcClosed {
+		return
+	}
 	ewc.inq.Write(data)
 	q := &ewc.inq
 	r := 0
@@ -377,11 +438,15 @@ func esWebsocketClientInput(opaque any, data []byte) {
 		}
 		fallthrough
 	case ewcConnected:
-		if wspkg.WebSocketParse(q, esWebsocketClientInputWs, ewc, &ewc.ws) != 0 {
+		result := wspkg.WebSocketParse(q, esWebsocketClientInputWs, ewc, &ewc.ws)
+		if ewc.closeReceived {
+			ewc.state = ewcClosing
+			ewc.timer.ArmDeltaSec(1)
+			return
+		}
+		if result == 1 {
 			ewc.statusStr = "Websocket error"
 			r = 1
-		} else {
-			r = 0
 		}
 	default:
 		return
@@ -399,6 +464,16 @@ func esWebsocketClientInput(opaque any, data []byte) {
 
 func esWebsocketTimeout(aux any) {
 	ewc := aux.(*esWebsocketClient)
+	if ewc.state == ewcClosed {
+		return
+	}
+	if ewc.state == ewcClosing {
+		if ewc.closeReceived {
+			esWebsocketClientClose(ewc, ewc.closeStatus, ewc.closeMessage)
+		}
+		esWebsocketClientNetDestroy(ewc)
+		return
+	}
 	if !ewc.alive {
 		esWebsocketClientClose(ewc, wspkg.WSStatusAbnormalClose, "Timeout")
 		esWebsocketClientNetDestroy(ewc) // Will release the ref we have
@@ -407,10 +482,7 @@ func esWebsocketTimeout(aux any) {
 
 	ewc.alive = false
 	var q bytes.Buffer
-	wspkg.WebSocketAppendHdr(&q, 9, 4, nil)
-	var payload uint32
-	q.Write([]byte{byte(payload), byte(payload >> 8),
-		byte(payload >> 16), byte(payload >> 24)})
+	wspkg.WebSocketAppend(&q, wspkg.WSOpcodePing, []byte{0, 0, 0, 0}, 4, &ewc.ws)
 	ewcSendq(ewc.connection, &q, 0)
 	ewc.timer.ArmDeltaSec(20)
 }
@@ -420,9 +492,16 @@ func esWebsocketTimeout(aux any) {
 // ---------------------------------------------------------------------------
 
 func esWebsocketClientConnected(ewc *esWebsocketClient, err string) {
+	if ewc.state == ewcClosed {
+		return
+	}
 	if err != "" {
-		esWebsocketClientClose(ewc, wspkg.WSStatusAbnormalClose, err)
-		esWebsocketClientNetDestroy(ewc) // Will release the ref we have
+		if ewc.closeReceived {
+			esWebsocketClientClose(ewc, ewc.closeStatus, ewc.closeMessage)
+		} else if ewc.state != ewcClosing {
+			esWebsocketClientClose(ewc, wspkg.WSStatusAbnormalClose, err)
+		}
+		esWebsocketClientNetDestroy(ewc)
 		return
 	}
 
@@ -441,9 +520,12 @@ func esWebsocketClientConnected(ewc *esWebsocketClient, err string) {
 			"Sec-WebSocket-Key: %s\r\n",
 		ewc.path, ewc.hostname, key)
 	ewc.connection.Send([]byte(buf), len(buf), 1)
+	if ewc.protocol != "" {
+		line := "Sec-WebSocket-Protocol: " + ewc.protocol + "\r\n"
+		ewc.connection.Send([]byte(line), len(line), 1)
+	}
 	ewc.connection.Send([]byte("\r\n"), 2, 0)
 
-	ewc.timer.Setup(esEnv.asyncIO, esWebsocketTimeout, ewc)
 	ewc.timer.ArmDeltaSec(20)
 }
 
@@ -451,18 +533,35 @@ func esWebsocketClientConnected(ewc *esWebsocketClient, err string) {
 // C: es_websocket_client_connect (es_websocket.c:529-552)
 // ---------------------------------------------------------------------------
 
+func esWebsocketClientStartDNS(aux any) {
+	ewc := aux.(*esWebsocketClient)
+	if !ewc.dnsRef || ewc.state == ewcClosed {
+		return
+	}
+	ewc.dnsLookup = esEnv.asyncIO.DNSLookupHost(ewc.hostname, esWebsocketClientConnect, ewc)
+}
+
 func esWebsocketClientConnect(opaque any, dnsLookupStatus asyncio.DNSStatus, data any) {
 	ewc := opaque.(*esWebsocketClient)
+	if ewc.state == ewcClosed {
+		return
+	}
 	ewc.dnsLookup = nil
 	if dnsLookupStatus == asyncio.DNSStatusCompleted {
 		// C: data is const net_addr_t *
 		na, _ := data.(*netcore.NetAddr)
 		if na == nil {
 			esWebsocketClientClose(ewc, wspkg.WSStatusAbnormalClose, "DNS failure")
+			ewc.dnsRef = false
 			EsResourceRelease(&ewc.super)
 			return
 		}
 		na.Port = uint16(ewc.port)
+		ewc.dnsRef = false
+		ewc.connectionRef = true // DNS ref is now owned by the connection attempt.
+		// Cover TCP and TLS handshakes, which happen after dial succeeds.
+		ewc.timer.Setup(esEnv.asyncIO, esWebsocketTimeout, ewc)
+		ewc.timer.ArmDeltaSec(60)
 		// C: asyncio_connect — error_cb doubles as connected callback
 		// (err == NULL / "" on success); read errors and connect
 		// failures also land here, exactly like C.
@@ -478,6 +577,7 @@ func esWebsocketClientConnect(opaque any, dnsLookupStatus asyncio.DNSStatus, dat
 	} else {
 		errStr, _ := data.(string)
 		esWebsocketClientClose(ewc, wspkg.WSStatusAbnormalClose, errStr)
+		ewc.dnsRef = false
 		EsResourceRelease(&ewc.super)
 	}
 }
@@ -503,12 +603,14 @@ func esWebsocketClientCreate(ctx *gaftape.Context) int {
 	ec := EsGet(ctx)
 	url := ctx.SafeToString(0)
 	proto := ctx.GetString(1)
+	if strings.ContainsAny(url+proto, "\r\n") {
+		ctx.Error(gaftape.GAF_ERR_TYPE_ERROR, "Invalid WebSocket URL or subprotocol")
+	}
 
 	ewc := &esWebsocketClient{}
 	ewc.super.erClass = esResourceWebsocketClient
 	ewc.super.Data = ewc
 	ewc.taskGroup = esEnv.tasks.GroupCreate()
-	misc.PrngSeed2(ewc.wsMaskGen())
 
 	EsResourceLink(&ewc.super, ec, 1)
 
@@ -536,23 +638,17 @@ func esWebsocketClientCreate(ctx *gaftape.Context) int {
 
 	ewc.hostname = misc.CStr(hostname[:])
 	ewc.path = misc.CStr(path[:])
+	if ewc.path == "" {
+		ewc.path = "/"
+	}
 	ewc.port = port
 
 	EsResourceRetain(&ewc.super) // for DNS lookup
-	ewc.dnsLookup = esEnv.asyncIO.DNSLookupHost(ewc.hostname,
-		esWebsocketClientConnect, ewc)
+	ewc.dnsRef = true
+	esEnv.asyncIO.RunTask(esWebsocketClientStartDNS, ewc)
 
 	EsResourcePush(ctx, &ewc.super)
 	return 1
-}
-
-// wsMaskGen — C: ewc_ws.maskgen (prng_t); the Go WebSocketState carries
-// MaskGen []byte — keep a Prng alongside and expose the slice.
-func (ewc *esWebsocketClient) wsMaskGen() *misc.Prng {
-	if ewc.maskGen == nil {
-		ewc.maskGen = &misc.Prng{}
-	}
-	return ewc.maskGen
 }
 
 // ---------------------------------------------------------------------------
@@ -928,10 +1024,7 @@ func ewsInput(hc *httpnet.HTTPConnection, opcode int, data []byte,
 	length int, connectionOpaque any) int {
 	ewsc := connectionOpaque.(*esWebsocketServerConnection)
 	t := ewscMaketask(ewsc, opcode)
-	// data is always nul terminated with an extra allocated byte
-	// not visible in 'len', pass that on
-	t.buf = make([]byte, length+1)
-	copy(t.buf, data[:length+1])
+	t.buf = bytes.Clone(data[:length])
 	t.bufsize = length
 	esEnv.tasks.RunInGroup(esWebsocketServerConnectionInputFn,
 		t, ewsc.taskGroup)

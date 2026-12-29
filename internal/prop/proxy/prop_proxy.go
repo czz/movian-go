@@ -33,6 +33,10 @@ import (
 	propcore "github.com/czz/movian-go/internal/prop"
 )
 
+// STPP carries remote images and property values larger than plugin frames,
+// so its frame and assembled-message cap is independent of the 10 MiB limit.
+const maxProxyWebSocketPayloadSize = 64 * 1024 * 1024
+
 // STPP protocol constants (C: src/api/stpp.h)
 const (
 	MGPPVersion = 3
@@ -146,9 +150,11 @@ type ProxyConnection struct {
 	subTrees map[*propcore.Subscription]map[uint32]*propcore.Prop // C: s->hps_prop_tree
 	meta     map[*propcore.Prop]*proxyMeta                        // per-prop bookkeeping
 
-	imageCond  *sync.Cond   // C: ppc_image_cond (bound to ppc.mu)
-	imageReqs  []*imageReq  // C: ppc_image_requests
-	imageReqID atomic.Int32 // C: ppc_image_req_id_generator (atomic)
+	imageCond      *sync.Cond   // C: ppc_image_cond (bound to ppc.mu)
+	imageReqs      []*imageReq  // C: ppc_image_requests
+	imageReqID     atomic.Int32 // C: ppc_image_req_id_generator (atomic)
+	dead           bool
+	handshakeTimer asyncio.Timer
 }
 
 // NewProxyConnection is C's prop_proxy_connect (prop_proxy.c:844-869).
@@ -157,6 +163,7 @@ type ProxyConnection struct {
 func NewProxyConnection(aio *asyncio.AsyncIO, url string, status *propcore.Prop) *ProxyConnection {
 	ppc := &ProxyConnection{refCount: 1, aio: aio}
 	ppc.imageCond = sync.NewCond(&ppc.mu)
+	ppc.handshakeTimer.Setup(aio, ppcHandshakeTimeout, ppc)
 	ppc.outq.HtsbufQueueSetup(0)
 	ppc.subTrees = make(map[*propcore.Subscription]map[uint32]*propcore.Prop)
 	ppc.meta = make(map[*propcore.Prop]*proxyMeta)
@@ -201,16 +208,14 @@ func (ppc *ProxyConnection) Release() {
 	if atomic.AddInt32(&ppc.refCount, -1) != 0 {
 		return
 	}
-	if ppc.conn != nil {
-		ppc.aio.RunTask(ppcDelFD, ppc.conn)
-	}
-	ppc.ws.packet = nil // C: free(ppc->ppc_ws.packet)
+	ppc.aio.RunTask(ppcReleaseTask, ppc)
 	// C: prop_ref_dec(ppc->ppc_error) / ppc_closepage — Go GC handles
 }
 
-// ppcDelFD is C's ppc_del_fd (asyncio task).
-func ppcDelFD(aux any) {
-	asyncio.DelFD(aux.(*asyncio.AsyncIOFD))
+func ppcReleaseTask(aux any) {
+	ppc := aux.(*ProxyConnection)
+	ppc.disconnect(false)
+	ppc.ws.packet = nil // C: free(ppc->ppc_ws.packet)
 }
 
 // Close is C's prop_proxy_close.
@@ -233,6 +238,7 @@ func (ppc *ProxyConnection) GetRoot() *propcore.Prop {
 // The C `reconnect` parameter is unused — once disconnected the
 // connection stays dead.
 func (ppc *ProxyConnection) disconnect(reconnect bool) {
+	ppc.handshakeTimer.Disarm()
 	if ppc.conn != nil {
 		asyncio.DelFD(ppc.conn)
 		ppc.conn = nil
@@ -241,6 +247,7 @@ func (ppc *ProxyConnection) disconnect(reconnect bool) {
 
 	ppc.mu.Lock()
 	defer ppc.mu.Unlock()
+	ppc.dead = true
 	ppc.conn = nil
 	for _, ppi := range ppc.imageReqs {
 		ppi.done = true
@@ -300,6 +307,7 @@ func ppcConnect(aux any, status asyncio.DNSStatus, data any) {
 		if s, ok := data.(string); ok {
 			ppc.setError(s)
 		}
+		ppc.disconnect(false)
 		ppc.Release()
 		return
 	default:
@@ -307,6 +315,7 @@ func ppcConnect(aux any, status asyncio.DNSStatus, data any) {
 	}
 	if na == nil {
 		ppc.setError("DNS resolution failed")
+		ppc.disconnect(false)
 		ppc.Release()
 		return
 	}
@@ -324,12 +333,19 @@ func ppcConnected(aux any, err string) {
 		ppc.disconnect(false)
 		return
 	}
+	ppc.handshakeTimer.ArmDeltaSec(10)
 	req := "GET /api/mgpp HTTP/1.1\r\n" +
 		"Connection: Upgrade\r\n" +
 		"Upgrade: websocket\r\n" +
 		"Sec-WebSocket-Key: 1\r\n" +
 		"\r\n"
 	ppc.conn.Send([]byte(req), len(req), 0)
+}
+
+func ppcHandshakeTimeout(aux any) {
+	ppc := aux.(*ProxyConnection)
+	ppc.setError("Websocket handshake timeout")
+	ppc.disconnect(false)
 }
 
 // setError is C's prop_set_string(ppc->ppc_error, ...) — nil-safe.
@@ -357,7 +373,7 @@ func (ppc *ProxyConnection) sendHello() {
 func httpReadLine(q *misc.HtsbufQueue) (string, bool, bool) {
 	l := q.Find(0xa)
 	if l == -1 {
-		return "", false, false
+		return "", false, q.Len() >= 10000
 	}
 	if l >= 10000 {
 		return "", false, true // C: return (void *)-1
@@ -453,6 +469,9 @@ func wsParse(q *misc.HtsbufQueue, cb func(opaque any, opcode int, data []byte) i
 			length = int64(binary.BigEndian.Uint64(hdr[2:]))
 			hoff = 10
 		}
+		if opcode >= 8 && (fin == 0 || length > 125) {
+			return 1
+		}
 
 		var m []byte
 		if hdr[1]&0x80 != 0 {
@@ -463,7 +482,11 @@ func wsParse(q *misc.HtsbufQueue, cb func(opaque any, opcode int, data []byte) i
 			hoff += 4
 		}
 
-		if int64(q.Len()) < int64(hoff)+length {
+		// Reject before queue arithmetic or payload allocation.
+		if length < 0 || length > maxProxyWebSocketPayloadSize {
+			return 1
+		}
+		if length > int64(q.Len()-hoff) {
 			return 0
 		}
 		q.Drop(hoff)
@@ -493,6 +516,9 @@ func wsParse(q *misc.HtsbufQueue, cb func(opaque any, opcode int, data []byte) i
 		}
 		if opcode != 0 {
 			ws.opcode = opcode
+		}
+		if len(d) > maxProxyWebSocketPayloadSize-len(ws.packet) {
+			return 1
 		}
 		ws.packet = append(ws.packet, d...)
 		if fin == 0 {
@@ -544,7 +570,8 @@ func (ppc *ProxyConnection) wsInputHello(data []byte) int {
 	}
 	if data[0] != MGPPVersion {
 		ppc.setError(fmt.Sprintf("Incompatible version %d", data[0]))
-		return -1
+		ppc.disconnect(false)
+		return 0
 	}
 	data = data[1:]
 	if len(data) < 16 {
@@ -552,9 +579,11 @@ func (ppc *ProxyConnection) wsInputHello(data []byte) int {
 	}
 	if len(proxyDeps.runningInstance) >= 16 && string(data[:16]) == string(proxyDeps.runningInstance[:16]) {
 		ppc.setError("Refusing connection to myself")
-		return -1
+		ppc.disconnect(false)
+		return 0
 	}
 	// uint8_t flags = data[16]; (unused in C)
+	ppc.handshakeTimer.Disarm()
 	ppc.mu.Lock()
 	ppc.wsOpen = 2
 	ppc.sendq()
@@ -1074,11 +1103,16 @@ func (ppc *ProxyConnection) sendProp(p *propcore.Prop, q *misc.HtsbufQueue) {
 	var b [4]byte
 	wr32LE(b[:], p.GetProxyID())
 	q.Append(b[:])
-	if m := ppc.meta[p]; m != nil {
-		for _, e := range m.pfx {
-			q.AppendByte(byte(len(e)))
-			q.Append([]byte(e))
-		}
+	ppc.mu.Lock()
+	m := ppc.meta[p]
+	var pfx []string
+	if m != nil {
+		pfx = slices.Clone(m.pfx)
+	}
+	ppc.mu.Unlock()
+	for _, e := range pfx {
+		q.AppendByte(byte(len(e)))
+		q.Append([]byte(e))
 	}
 	q.AppendByte(0)
 }
@@ -1429,6 +1463,13 @@ func (ppc *ProxyConnection) ImageLoader(url string, imageMeta any,
 	}
 
 	ppc.mu.Lock()
+	if ppc.dead {
+		ppc.mu.Unlock()
+		if c != nil {
+			misc.CancellableUnbind(c, ppi)
+		}
+		return nil, errors.New("Connection lost")
+	}
 	ppc.imageReqs = slices.Insert(ppc.imageReqs, 0, ppi)
 	ppc.sendQueue(&q)
 	for !ppi.done {
