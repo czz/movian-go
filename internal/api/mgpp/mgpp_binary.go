@@ -21,7 +21,10 @@ func mgppHandleBinarySub(mgpp *Mgpp, data []byte) error {
 	flags := binary.LittleEndian.Uint16(data[8:10])
 
 	// Parse name vector from data[10:]
-	nameVec := decodeStringVector(data[10:])
+	nameVec, err := decodeStringVector(data[10:])
+	if err != nil {
+		return err
+	}
 
 	return mgppCmdSub(mgpp, id, propRef, "", flags, nameVec, mgppSubBinary)
 }
@@ -106,7 +109,7 @@ func mgppHandleBinarySet(mgpp *Mgpp, data []byte) error {
 
 // mgppHandleBinaryEvent handles event command in binary mode
 func mgppHandleBinaryEvent(mgpp *Mgpp, data []byte) error {
-	if len(data) < 4 {
+	if len(data) < 8 {
 		return fmt.Errorf("event data too short")
 	}
 
@@ -147,24 +150,26 @@ func mgppHandleBinaryEvent(mgpp *Mgpp, data []byte) error {
 			args.View, eventData = mgppDecodeString(eventData)
 		}
 		if flags&0x04 != 0 {
-			itemRef := int(binary.LittleEndian.Uint32(eventData[0:4]))
-			if len(eventData) >= 4 {
-				ip := mgppResolvePropRef(mgpp, itemRef)
-				if ip != nil {
-					args.ItemModel = ip
-				}
-				eventData = eventData[4:]
+			if len(eventData) < 4 {
+				return fmt.Errorf("openurl item model reference too short")
 			}
+			itemRef := int(binary.LittleEndian.Uint32(eventData[0:4]))
+			ip := mgppResolvePropRef(mgpp, itemRef)
+			if ip != nil {
+				args.ItemModel = ip
+			}
+			eventData = eventData[4:]
 		}
 		if flags&0x08 != 0 {
-			parentRef := int(binary.LittleEndian.Uint32(eventData[0:4]))
-			if len(eventData) >= 4 {
-				pp := mgppResolvePropRef(mgpp, parentRef)
-				if pp != nil {
-					args.ParentModel = pp
-				}
-				eventData = eventData[4:]
+			if len(eventData) < 4 {
+				return fmt.Errorf("openurl parent model reference too short")
 			}
+			parentRef := int(binary.LittleEndian.Uint32(eventData[0:4]))
+			pp := mgppResolvePropRef(mgpp, parentRef)
+			if pp != nil {
+				args.ParentModel = pp
+			}
+			eventData = eventData[4:]
 		}
 		if flags&0x10 != 0 {
 			args.How, eventData = mgppDecodeString(eventData)
@@ -187,21 +192,22 @@ func mgppHandleBinaryEvent(mgpp *Mgpp, data []byte) error {
 func mgppDecodeStringVector(data []byte, pm *prop.PropManager) []event.ActionType {
 	var actions []event.ActionType
 	offset := 0
+	em := event.NewEventManager(pm)
 
-	for offset < len(data) {
+	for count := 0; offset < len(data) && count < mgppMaxSetPathComponents; count++ {
 		if offset+4 > len(data) {
 			break
 		}
-		strLen := int(binary.LittleEndian.Uint32(data[offset : offset+4]))
+		strLen := uint64(binary.LittleEndian.Uint32(data[offset : offset+4]))
 		offset += 4
 
-		if offset+strLen > len(data) {
+		if strLen > uint64(len(data)-offset) {
 			break
 		}
-		str := string(data[offset : offset+strLen])
-		offset += strLen
+		end := offset + int(strLen)
+		str := string(data[offset:end])
+		offset = end
 
-		em := event.NewEventManager(pm)
 		action := em.ActionStr2Code(str)
 		if action != event.ACTION_invalid {
 			actions = append(actions, action)
@@ -216,12 +222,13 @@ func mgppDecodeString(data []byte) (string, []byte) {
 	if len(data) < 4 {
 		return "", data
 	}
-	strLen := int(binary.LittleEndian.Uint32(data[0:4]))
-	if len(data) < 4+strLen {
+	strLen := uint64(binary.LittleEndian.Uint32(data[0:4]))
+	if strLen > uint64(len(data)-4) {
 		return "", data
 	}
-	str := string(data[4 : 4+strLen])
-	return str, data[4+strLen:]
+	end := 4 + int(strLen)
+	str := string(data[4:end])
+	return str, data[end:]
 }
 
 // mgppHandleBinaryReqMove handles req_move command in binary mode
@@ -254,8 +261,6 @@ func mgppHandleBinaryReqMove(mgpp *Mgpp, data []byte) error {
 
 	// Call prop_req_move
 	mgpp.pm.ReqMove(propPtr, before)
-	_ = propPtr
-	_ = before
 	return nil
 }
 
@@ -317,6 +322,7 @@ func mgppHandleBinaryImageLoad(mgpp *Mgpp, data []byte) error {
 	reqWidth := binary.LittleEndian.Uint32(data[8:12])
 	reqHeight := binary.LittleEndian.Uint32(data[12:16])
 	url := string(data[16:])
+	ctx, cancel := context.WithCancel(context.Background())
 
 	mgpp.mu.Lock()
 	defer mgpp.mu.Unlock()
@@ -328,11 +334,12 @@ func mgppHandleBinaryImageLoad(mgpp *Mgpp, data []byte) error {
 		ReqHeight: reqHeight,
 		Flags:     flags,
 		Mgpp:      mgpp,
+		Cancel:    cancel,
 	}
 	mgpp.ImageReqs[id] = req
 
 	// Load image asynchronously
-	go mgppImageReqDo(req)
+	go mgppImageReqDo(req, ctx)
 
 	return nil
 }
@@ -360,23 +367,31 @@ func mgppHandleBinaryImageCancel(mgpp *Mgpp, data []byte) error {
 }
 
 // mgppImageReqDo loads an image and sends the response
-func mgppImageReqDo(req *MgppImageReq) {
-	// Create context with cancellation
-	ctx, cancel := context.WithCancel(context.Background())
-	req.Cancel = cancel
+func mgppImageReqDo(req *MgppImageReq, ctx context.Context) {
+	mgpp := req.Mgpp
+	defer func() {
+		mgpp.mu.Lock()
+		if mgpp.ImageReqs[req.ID] == req {
+			delete(mgpp.ImageReqs, req.ID)
+		}
+		mgpp.mu.Unlock()
+	}()
+	if req.Cancel != nil {
+		defer req.Cancel()
+	}
 
 	// Load image using backend imageloader
 	var cacheControl = 0
 
-	if req.Mgpp.backendSystem == nil {
+	if mgpp.backendSystem == nil {
 		req.ErrStr = "backend system not configured"
 		mgppImageReqSendFail(req)
 		return
 	}
-	result, _ := req.Mgpp.backendSystem.Imageloader(req.URL, ctx, &cacheControl, nil, nil)
+	result, _ := mgpp.backendSystem.Imageloader(req.URL, ctx, &cacheControl, nil, nil)
 
-	req.Mgpp.mu.Lock()
-	defer req.Mgpp.mu.Unlock()
+	mgpp.mu.Lock()
+	defer mgpp.mu.Unlock()
 
 	if result == nil {
 		req.ErrStr = "Failed to load image"
@@ -541,7 +556,7 @@ func mgppSubBinary(sub *MgppSubscription, event any, args ...any) {
 		}
 		buflen += 8
 		buf = make([]byte, buflen)
-		binary.LittleEndian.PutUint32(buf[6:], spGet(before, sub).ID)
+		binary.LittleEndian.PutUint32(buf[6:], spID(spGet(before, sub)))
 		binary.LittleEndian.PutUint32(buf[10:], mgppPropertyExport(sub, p, true).ID)
 		buf[1] = MGPPAddChildsBefore
 	case prop.EventAddChildVector, prop.EventAddChildVectorDirect:
@@ -567,7 +582,7 @@ func mgppSubBinary(sub *MgppSubscription, event any, args ...any) {
 		}
 		buflen += len(pv)*4 + 4
 		buf = make([]byte, buflen)
-		binary.LittleEndian.PutUint32(buf[6:], spGet(before, sub).ID)
+		binary.LittleEndian.PutUint32(buf[6:], spID(spGet(before, sub)))
 		for i, p := range pv {
 			binary.LittleEndian.PutUint32(buf[10+i*4:], mgppPropertyExport(sub, p, true).ID)
 		}
@@ -603,9 +618,9 @@ func mgppSubBinary(sub *MgppSubscription, event any, args ...any) {
 			buflen += 4
 		}
 		buf = make([]byte, buflen)
-		binary.LittleEndian.PutUint32(buf[6:], spGet(p, sub).ID)
+		binary.LittleEndian.PutUint32(buf[6:], spID(spGet(p, sub)))
 		if before != nil {
-			binary.LittleEndian.PutUint32(buf[10:], spGet(before, sub).ID)
+			binary.LittleEndian.PutUint32(buf[10:], spID(spGet(before, sub)))
 		}
 		buf[1] = MGPPMoveChild
 	case prop.EventSelectChild:
@@ -615,7 +630,7 @@ func mgppSubBinary(sub *MgppSubscription, event any, args ...any) {
 		p, _ := args[0].(*prop.Prop)
 		buflen += 4
 		buf = make([]byte, buflen)
-		binary.LittleEndian.PutUint32(buf[6:], spGet(p, sub).ID)
+		binary.LittleEndian.PutUint32(buf[6:], spID(spGet(p, sub)))
 		buf[1] = MGPPSelectChild
 	case prop.EventValueProp:
 		if len(args) == 0 {
@@ -653,7 +668,7 @@ func mgppSubBinary(sub *MgppSubscription, event any, args ...any) {
 }
 
 // decodeStringVector decodes a string vector from binary data
-func decodeStringVector(data []byte) []string {
+func decodeStringVector(data []byte) ([]string, error) {
 	var result []string
 	offset := 0
 
@@ -666,9 +681,12 @@ func decodeStringVector(data []byte) []string {
 		if offset+length > len(data) {
 			break
 		}
+		if len(result) == mgppMaxSetPathComponents {
+			return nil, fmt.Errorf("SUBSCRIBE name vector exceeds %d components", mgppMaxSetPathComponents)
+		}
 		result = append(result, string(data[offset:offset+length]))
 		offset += length
 	}
 
-	return result
+	return result, nil
 }

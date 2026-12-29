@@ -132,6 +132,9 @@ type Mgpp struct {
 	HelloedOK     bool
 	ImageReqs     map[uint32]*MgppImageReq
 	mu            sync.Mutex
+	// stateMu guards connection state and must be acquired before mu when both are needed.
+	stateMu       sync.Mutex
+	closed        bool
 	ts            *trace.TraceSystem
 	pm            *prop.PropManager
 	backendSystem *core.BackendSystem

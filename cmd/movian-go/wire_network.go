@@ -499,7 +499,7 @@ func wireNetwork(ctx *appContext, gc *gconf.T) {
 						_ = apimgpp.MgppHandleJSON(apiMgpp, msg)
 					}
 				case 2: // Binary frame
-					_ = apimgpp.MgppHandleBinary(apiMgpp, nil, data[:dataLen])
+					_ = apimgpp.MgppHandleBinary(apiMgpp, &ctx.gconf.RunningInstance, data[:dataLen])
 				}
 				return 0
 			},
