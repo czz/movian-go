@@ -3,6 +3,9 @@ package core
 import (
 	"fmt"
 	"net"
+	"runtime"
+
+	"github.com/czz/movian-go/internal/networking/addrfallback"
 )
 
 // NetAddr represents a network address (IPv4 or IPv6)
@@ -199,6 +202,18 @@ const NetIFNameSize = 64
 // NetGetInterfaces returns all network interfaces
 func NetGetInterfaces() ([]NetIF, error) {
 	interfaces, err := net.Interfaces()
+	return netGetInterfaces(interfaces, err, runtime.GOOS, addrfallback.RoutedLocalAddr)
+}
+
+func netGetInterfaces(interfaces []net.Interface, err error, goos string,
+	localAddr func(string) (net.Addr, error)) ([]NetIF, error) {
+	if addrfallback.NeedsFallback(goos, len(interfaces), err) {
+		result, fallbackErr := netGetInterfacesFallback(err, localAddr)
+		if fallbackErr != nil {
+			result = []NetIF{}
+		}
+		return result, nil
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -247,5 +262,28 @@ func NetGetInterfaces() ([]NetIF, error) {
 		}
 	}
 
+	return result, nil
+}
+
+// netGetInterfacesFallback discovers each distinct routed IPv4 address when
+// Android denies net.Interfaces' netlink dump.
+func netGetInterfacesFallback(cause error, localAddr func(string) (net.Addr, error)) ([]NetIF, error) {
+	addresses, err := addrfallback.SourceAddresses(cause, localAddr)
+	if err != nil {
+		return nil, err
+	}
+	result := make([]NetIF, 0, len(addresses))
+	for _, addr := range addresses {
+		var ipv4 [4]byte
+		copy(ipv4[:], addr.AsSlice())
+		result = append(result, NetIF{
+			Name:     addr.String(),
+			Flags:    net.FlagUp | net.FlagRunning | net.FlagMulticast,
+			IPv4Addr: ipv4,
+			// The subnet mask is unavailable here; /32 avoids treating arbitrary
+			// numeric addresses as local, but Android LAN hosts may use the proxy.
+			IPv4Mask: [4]byte{255, 255, 255, 255},
+		})
+	}
 	return result, nil
 }

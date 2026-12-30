@@ -23,8 +23,10 @@ import (
 	"github.com/czz/movian-go/internal/trace"
 
 	"github.com/czz/movian-go/internal/app"
+	"github.com/czz/movian-go/internal/networking/core"
 	httpnet "github.com/czz/movian-go/internal/networking/http"
 	"github.com/czz/movian-go/internal/networking/ifaddr"
+	"github.com/czz/movian-go/internal/networking/udp"
 	"github.com/czz/movian-go/internal/version"
 )
 
@@ -287,7 +289,7 @@ type ssdpInterface struct {
 
 	aliveTimer  *time.Timer // C: si_alive_timer
 	searchTimer *time.Timer // C: si_search_timer
-	iface       *net.Interface
+	stopped     bool
 }
 
 // input handles a received datagram.
@@ -345,12 +347,24 @@ func recvLoop(conn *net.UDPConn, si *ssdpInterface, mc bool) {
 
 // sendAlive — C: ssdp_send_alive (ssdp.c:341-346)
 func (si *ssdpInterface) sendAlive() {
+	srv := si.srv
+	srv.mu.Lock()
+	defer srv.mu.Unlock()
+	if si.stopped {
+		return
+	}
 	si.sendNotify("ssdp:alive")
 	si.aliveTimer = time.AfterFunc(15*time.Second, func() { si.sendAlive() })
 }
 
 // sendSearch — C: ssdp_send_search (ssdp.c:352-355)
 func (si *ssdpInterface) sendSearch() {
+	srv := si.srv
+	srv.mu.Lock()
+	defer srv.mu.Unlock()
+	if si.stopped {
+		return
+	}
 	si.sendStatic(searchReq)
 	si.searchTimer = time.AfterFunc(60*time.Second, func() { si.sendSearch() })
 }
@@ -361,7 +375,6 @@ func (srv *Server) netIfUpdate(nis []netInterfaceInfo) {
 	srv.mu.Lock()
 	defer srv.mu.Unlock()
 
-	singleInterfaceMode := 0
 	for _, si := range srv.interfaces {
 		si.mark = true
 	}
@@ -379,25 +392,18 @@ func (srv *Server) netIfUpdate(nis []netInterfaceInfo) {
 			si = &ssdpInterface{
 				srv:    srv,
 				ifname: ni.name,
-				iface:  ni.iface,
 			}
 			si.myaddr = net.UDPAddr{IP: ni.ipv4, Port: 1900}
 
 			srv.ts.Debug("SSDP", "Trying to start on %s", ni.name)
 
-			// Multicast listener bound to :1900, joined on this interface
-			mc, err := net.ListenMulticastUDP("udp", si.iface,
-				&net.UDPAddr{IP: mcastAddr.IP, Port: 1900})
+			// Join SSDP on this interface address, including synthetic Android interfaces.
+			mc, err := udp.ListenMulticastUDP(
+				&net.UDPAddr{IP: mcastAddr.IP, Port: 1900}, ni.ipv4)
 			if err != nil {
-				// Failed to join for a specific interface — try all
-				mc, err = net.ListenMulticastUDP("udp", nil,
-					&net.UDPAddr{IP: mcastAddr.IP, Port: 1900})
-				if err != nil {
-					srv.ts.Error("SSDP", "Failed to join multicast group %s on %s",
-						mcastAddr.IP, ni.name)
-					continue
-				}
-				singleInterfaceMode = 1
+				srv.ts.Error("SSDP", "Failed to join multicast group %s on %s: %v",
+					mcastAddr.IP, ni.name, err)
+				continue
 			}
 			si.fdMc = mc
 
@@ -425,11 +431,7 @@ func (srv *Server) netIfUpdate(nis []netInterfaceInfo) {
 			si.searchTimer = time.AfterFunc(1*time.Second,
 				func() { si.sendSearch() })
 
-			srv.ts.Info("SSDP", "SSDP started on '%s'%s", si.ifname,
-				map[bool]string{true: ", Single interface mode"}[singleInterfaceMode == 1])
-			if singleInterfaceMode != 0 {
-				break
-			}
+			srv.ts.Info("SSDP", "SSDP started on '%s'", si.ifname)
 		} else {
 			si.mark = false
 		}
@@ -444,64 +446,52 @@ func (srv *Server) netIfUpdate(nis []netInterfaceInfo) {
 		}
 
 		srv.ts.Debug("SSDP", "SSDP stopped on %s", si.ifname)
-
-		if si.fdMc != nil {
-			si.fdMc.Close()
-		}
-		if si.fdUc != nil {
-			si.fdUc.Close()
-		}
-		if si.aliveTimer != nil {
-			si.aliveTimer.Stop()
-		}
-		if si.searchTimer != nil {
-			si.searchTimer.Stop()
-		}
+		si.stop()
 	}
 	srv.interfaces = keep
+}
+
+func (si *ssdpInterface) stop() {
+	si.stopped = true
+	if si.fdMc != nil {
+		si.fdMc.Close()
+	}
+	if si.fdUc != nil {
+		si.fdUc.Close()
+	}
+	if si.aliveTimer != nil {
+		si.aliveTimer.Stop()
+	}
+	if si.searchTimer != nil {
+		si.searchTimer.Stop()
+	}
 }
 
 // netInterfaceInfo carries name + IPv4 addr for netIfUpdate.
 // C: struct netif { ifname[], ipv4_addr[4] }
 type netInterfaceInfo struct {
-	name  string
-	ipv4  net.IP
-	iface *net.Interface
+	name string
+	ipv4 net.IP
 }
 
 // enumerateInterfaces gathers the interface list.
 // C: net_get_interfaces / the ni array walked by ssdp_netif_update
-func enumerateInterfaces() []netInterfaceInfo {
-	var out []netInterfaceInfo
-	ifaces, err := net.Interfaces()
+func enumerateInterfaces(getInterfaces func() ([]core.NetIF, error)) []netInterfaceInfo {
+	interfaces, err := getInterfaces()
 	if err != nil {
 		return nil
 	}
-	for i := range ifaces {
-		if ifaces[i].Flags&net.FlagUp == 0 ||
-			ifaces[i].Flags&net.FlagLoopback != 0 {
+
+	var out []netInterfaceInfo
+	for _, iface := range interfaces {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 ||
+			iface.IPv4Addr == [4]byte{} {
 			continue
 		}
-		addrs, err := ifaces[i].Addrs()
-		if err != nil {
-			continue
-		}
-		for _, a := range addrs {
-			ipn, ok := a.(*net.IPNet)
-			if !ok {
-				continue
-			}
-			ip4 := ipn.IP.To4()
-			if ip4 == nil {
-				continue
-			}
-			out = append(out, netInterfaceInfo{
-				name:  ifaces[i].Name,
-				ipv4:  ip4,
-				iface: &ifaces[i],
-			})
-			break
-		}
+		out = append(out, netInterfaceInfo{
+			name: iface.Name,
+			ipv4: net.IP(iface.IPv4Addr[:]),
+		})
 	}
 	return out
 }
@@ -543,9 +533,9 @@ func NewServer(uuid string, httpPort int, nm *ifaddr.NetIfAddrManager,
 	// no source of interface events at all → nothing binds (tests pass nil).
 	if nm != nil {
 		nm.RegisterNetworkChangeCallback(context.Background(), func() {
-			srv.netIfUpdate(enumerateInterfaces())
+			srv.netIfUpdate(enumerateInterfaces(core.NetGetInterfaces))
 		})
-		srv.netIfUpdate(enumerateInterfaces())
+		srv.netIfUpdate(enumerateInterfaces(core.NetGetInterfaces))
 	}
 	return srv
 }

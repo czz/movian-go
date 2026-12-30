@@ -26,7 +26,7 @@ import (
 // NewSTPPClient creates a new STPP client
 func NewMGPPClient(pm *prop.PropManager, settingsMgr *settingscore.SettingsManager,
 	ss *service.ServiceSystem, store *htsmsg.Store,
-	netIfMgr *ifaddr.NetIfAddrManager) *MGPPClient {
+	netIfMgr *ifaddr.NetIfAddrManager, ts *trace.TraceSystem) *MGPPClient {
 	// Generate instance ID
 	b := make([]byte, 16)
 	instanceID := "00000000000000000000000000000000"
@@ -44,6 +44,7 @@ func NewMGPPClient(pm *prop.PropManager, settingsMgr *settingscore.SettingsManag
 		pm:               pm,
 		store:            store,
 		netIfMgr:         netIfMgr,
+		ts:               ts,
 		getNetInterfaces: netcore.NetGetInterfaces,
 	}
 }
@@ -446,23 +447,20 @@ func (c *MGPPClient) netifUpdate() {
 		return
 	}
 
-	// C: if(stpp_fd_mc == NULL) bind multicast + join group
-	if c.multicastConn == nil {
-		addr, err := net.ResolveUDPAddr("udp", c.multicastAddr)
-		if err == nil && addr.IP != nil {
-			conn, err := udp.NewUDPMulticast(addr.IP.String(), addr.Port, nil)
-			if err == nil {
-				c.multicastConn = conn
-				go udpReadLoop(conn, nil, c.mgppMulticastInput)
-			}
-		}
-	}
 	c.mu.Unlock()
 
 	nis, err := c.getNetInterfaces()
 	if err != nil {
 		return
 	}
+	active := nis[:0]
+	for _, ni := range nis {
+		if ni.Flags&net.FlagUp != 0 && ni.Flags&net.FlagRunning != 0 &&
+			ni.Flags&net.FlagLoopback == 0 && ni.IPv4Addr != [4]byte{} {
+			active = append(active, ni)
+		}
+	}
+	nis = active
 
 	announcements := make([]struct {
 		conn *udp.UDPConn
@@ -473,6 +471,20 @@ func (c *MGPPClient) netifUpdate() {
 		c.mu.Unlock()
 		return
 	}
+	addr, addrErr := net.ResolveUDPAddr("udp", c.multicastAddr)
+	if addrErr == nil && addr.IP != nil && c.multicastConn == nil {
+		conn, listenErr := udp.NewMulticastSocket(addr)
+		if listenErr == nil {
+			c.multicastConn = conn
+			c.multicastJoined = make(map[string]struct{})
+			go udpReadLoop(conn, nil, c.mgppMulticastInput)
+		} else {
+			c.ts.Error("MGPP", "Multicast socket failed: %v", listenErr)
+		}
+	}
+	if addrErr == nil && c.multicastConn != nil {
+		multicastAddresses(c.multicastJoined, nis, c.multicastConn, addr.IP, c.ts)
+	}
 
 	// C: mark all interfaces, unmark those still present
 	for _, si := range c.interfaces {
@@ -480,11 +492,6 @@ func (c *MGPPClient) netifUpdate() {
 	}
 
 	for _, ni := range nis {
-		if ni.Flags&net.FlagUp == 0 || ni.Flags&net.FlagRunning == 0 ||
-			ni.Flags&net.FlagLoopback != 0 || ni.IPv4Addr == [4]byte{} {
-			continue
-		}
-
 		var si *mgppInterface
 		for _, x := range c.interfaces {
 			if bytes.Equal(x.myAddr, ni.IPv4Addr[:]) {
@@ -537,10 +544,55 @@ func (c *MGPPClient) netifUpdate() {
 	c.interfaces = kept
 	c.mu.Unlock()
 
-	if addr, err := net.ResolveUDPAddr("udp", c.multicastAddr); err == nil {
+	if addrErr == nil {
 		for _, announcement := range announcements {
 			announcement.conn.Write(announcement.msg, addr)
 		}
+	}
+}
+
+func multicastAddresses(joined map[string]struct{}, interfaces []netcore.NetIF, conn *udp.UDPConn, group net.IP, ts *trace.TraceSystem) {
+	addresses := make([]net.IP, 0, len(interfaces))
+	for _, ni := range interfaces {
+		addresses = append(addresses, net.IP(ni.IPv4Addr[:]))
+	}
+	updateMulticastAddresses(joined, addresses,
+		func(ip net.IP) error { return conn.JoinMulticast(group, ip) },
+		func(ip net.IP) error { return conn.LeaveMulticast(group, ip) },
+		func(ip net.IP, err error) { ts.Error("MGPP", "Multicast membership on %s failed: %v", ip, err) })
+}
+
+func updateMulticastAddresses(joined map[string]struct{}, addresses []net.IP,
+	join, leave func(net.IP) error, logError func(net.IP, error)) {
+	seen := make(map[string]struct{}, len(addresses))
+	for _, ip := range addresses {
+		seen[ip.String()] = struct{}{}
+	}
+	for key := range joined {
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		ip := net.ParseIP(key)
+		if err := leave(ip); err != nil {
+			logError(ip, err)
+		}
+		delete(joined, key)
+	}
+	processed := make(map[string]struct{}, len(addresses))
+	for _, ip := range addresses {
+		key := ip.String()
+		if _, duplicate := processed[key]; duplicate {
+			continue
+		}
+		processed[key] = struct{}{}
+		if _, exists := joined[key]; exists {
+			continue
+		}
+		if err := join(ip); err != nil {
+			logError(ip, err)
+			continue
+		}
+		joined[key] = struct{}{}
 	}
 }
 
@@ -579,10 +631,11 @@ func (c *MGPPClient) DiscoverFini() {
 		c.mgppControlleeDestroyLocked(c.controllees[0])
 	}
 
-	// Close multicast connection
+	// Closing the multicast socket drops all memberships.
 	if c.multicastConn != nil {
 		c.multicastConn.Close()
 		c.multicastConn = nil
+		c.multicastJoined = nil
 	}
 	c.mu.Unlock()
 

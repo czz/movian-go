@@ -2,6 +2,7 @@ package ifaddr
 
 import (
 	"context"
+	"log"
 	"net"
 	"runtime"
 	"strings"
@@ -9,7 +10,9 @@ import (
 	"time"
 
 	"github.com/czz/movian-go/internal/asyncio"
+	"github.com/czz/movian-go/internal/networking/addrfallback"
 	netcore "github.com/czz/movian-go/internal/networking/core"
+	"github.com/czz/movian-go/internal/trace"
 )
 
 // NetInterface represents a network interface
@@ -38,9 +41,15 @@ type NetIfAddrManager struct {
 	monitorRegistered      bool
 	monitorCheckMu         sync.Mutex
 	monitorInterfaces      map[string]interfaceSnapshot
+	monitorErrorLogged     bool
 	nextCallbackID         int
 	asyncioInstance        *asyncio.AsyncIO
 	getInterfaces          func(context.Context) ([]*NetInterface, error)
+	netInterfaces          func() ([]net.Interface, error)
+	goos                   func() string
+	routeLocalAddr         func(string) (net.Addr, error)
+	traceSystem            *trace.TraceSystem
+	monitorPollInterval    time.Duration
 }
 
 // NewNetIfAddrManager creates a new network interface manager
@@ -51,12 +60,41 @@ func NewNetIfAddrManager(asyncioInstance *asyncio.AsyncIO) *NetIfAddrManager {
 	}
 }
 
-// GetInterfaces returns all network interfaces
+// GetInterfaces lists all network interfaces and falls back to routed source
+// addresses on Android, where net.Interfaces cannot read the netlink dump.
 func (nim *NetIfAddrManager) GetInterfaces(ctx context.Context) ([]*NetInterface, error) {
-	interfaces, err := net.Interfaces()
+	getInterfaces := nim.netInterfaces
+	if getInterfaces == nil {
+		getInterfaces = net.Interfaces
+	}
+	interfaces, err := getInterfaces()
+	if addrfallback.NeedsFallback(nim.operatingSystem(), len(interfaces), err) {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		localAddr := nim.routeLocalAddr
+		if localAddr == nil {
+			localAddr = addrfallback.RoutedLocalAddr
+		}
+		addresses, fallbackErr := addrfallback.SourceAddresses(err, localAddr)
+		if fallbackErr != nil {
+			nim.logMonitorError(fallbackErr)
+			return []*NetInterface{}, nil
+		}
+		nim.resetMonitorError()
+		result := make([]*NetInterface, 0, len(addresses))
+		for _, addr := range addresses {
+			result = append(result, &NetInterface{
+				Name: addr.String(), Addresses: []string{addr.String() + "/32"},
+				Flags: "up|running|multicast",
+			})
+		}
+		return result, nil
+	}
 	if err != nil {
 		return nil, err
 	}
+	nim.resetMonitorError()
 
 	result := make([]*NetInterface, 0, len(interfaces))
 
@@ -181,9 +219,13 @@ func (nim *NetIfAddrManager) StartNetworkMonitor(ctx context.Context) error {
 		}, nil)
 	}
 
-	if runtime.GOOS != "android" {
+	if nim.operatingSystem() != "android" {
+		interval := nim.monitorPollInterval
+		if interval <= 0 {
+			interval = 5 * time.Second
+		}
 		go func() {
-			ticker := time.NewTicker(5 * time.Second)
+			ticker := time.NewTicker(interval)
 			defer ticker.Stop()
 			for {
 				select {
@@ -195,7 +237,15 @@ func (nim *NetIfAddrManager) StartNetworkMonitor(ctx context.Context) error {
 			}
 		}()
 	}
+
 	return nil
+}
+
+func (nim *NetIfAddrManager) operatingSystem() string {
+	if nim.goos != nil {
+		return nim.goos()
+	}
+	return runtime.GOOS
 }
 
 func (nim *NetIfAddrManager) asyncioNetworkChange() {
@@ -227,7 +277,11 @@ func (nim *NetIfAddrManager) checkInterfaces(ctx context.Context, initial bool) 
 		get = nim.GetInterfaces
 	}
 	interfaces, err := get(ctx)
-	if err != nil || ctx.Err() != nil {
+	if err != nil {
+		nim.logMonitorError(err)
+		return
+	}
+	if ctx.Err() != nil {
 		return
 	}
 	current := make(map[string]interfaceSnapshot, len(interfaces))
@@ -246,6 +300,33 @@ func (nim *NetIfAddrManager) checkInterfaces(ctx context.Context, initial bool) 
 	}
 	nim.monitorInterfaces = current
 	nim.triggerNetworkChange()
+}
+
+func (nim *NetIfAddrManager) resetMonitorError() {
+	nim.networkChangeMutex.Lock()
+	nim.monitorErrorLogged = false
+	nim.networkChangeMutex.Unlock()
+}
+
+func (nim *NetIfAddrManager) SetTraceSystem(ts *trace.TraceSystem) {
+	if nim != nil {
+		nim.traceSystem = ts
+	}
+}
+
+func (nim *NetIfAddrManager) logMonitorError(err error) {
+	nim.networkChangeMutex.Lock()
+	if nim.monitorErrorLogged {
+		nim.networkChangeMutex.Unlock()
+		return
+	}
+	nim.monitorErrorLogged = true
+	nim.networkChangeMutex.Unlock()
+	if nim.traceSystem != nil {
+		nim.traceSystem.Trace(trace.TRACE_ERROR, "NET", "network interface monitor: %v", err)
+		return
+	}
+	log.Printf("network interface monitor: %v", err)
 }
 
 // StopNetworkMonitor stops monitoring network interface changes

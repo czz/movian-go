@@ -9,12 +9,13 @@ import (
 
 // UDPConn represents a UDP connection
 type UDPConn struct {
-	conn       *net.UDPConn
-	localAddr  *net.UDPAddr
-	remoteAddr *net.UDPAddr
-	broadcast  bool
-	mu         sync.Mutex
-	closed     bool
+	conn                *net.UDPConn
+	localAddr           *net.UDPAddr
+	remoteAddr          *net.UDPAddr
+	broadcast           bool
+	mu                  sync.Mutex
+	closed              bool
+	multicastInterfaces map[string]*net.Interface
 }
 
 // NewUDPConn creates a new UDP connection
@@ -52,22 +53,86 @@ func NewUDPConn(bindAddr string, port int, broadcast bool) (*UDPConn, error) {
 	}, nil
 }
 
-// NewUDPMulticast creates a new UDP multicast connection
-func NewUDPMulticast(multicastAddr string, port int, iface *net.Interface) (*UDPConn, error) {
-	addr, err := net.ResolveUDPAddr("udp", fmt.Sprintf("%s:%d", multicastAddr, port))
+func listenMulticastSocket(group *net.UDPAddr) (*net.UDPConn, error) {
+	conn, err := net.ListenUDP("udp4", group)
 	if err != nil {
-		return nil, fmt.Errorf("failed to resolve multicast address: %w", err)
+		return nil, err
 	}
+	if err := configureMulticastSocket(conn); err != nil {
+		conn.Close()
+		return nil, err
+	}
+	return conn, nil
+}
 
-	conn, err := net.ListenMulticastUDP("udp", iface, addr)
+// NewMulticastSocket opens a reusable IPv4 UDP socket for a multicast group.
+func NewMulticastSocket(group *net.UDPAddr) (*UDPConn, error) {
+	conn, err := listenMulticastSocket(group)
 	if err != nil {
-		return nil, fmt.Errorf("failed to listen on multicast: %w", err)
+		return nil, err
 	}
+	return &UDPConn{conn: conn, localAddr: conn.LocalAddr().(*net.UDPAddr)}, nil
+}
 
-	return &UDPConn{
-		conn:      conn,
-		localAddr: conn.LocalAddr().(*net.UDPAddr),
-	}, nil
+// ListenMulticastUDP binds a multicast socket and joins the group on localIP.
+func ListenMulticastUDP(group *net.UDPAddr, localIP net.IP) (*net.UDPConn, error) {
+	conn, err := listenMulticastSocket(group)
+	if err != nil {
+		return nil, err
+	}
+	iface, err := multicastInterface(localIP)
+	if err != nil {
+		conn.Close()
+		return nil, err
+	}
+	if err := joinMulticast(conn, group.IP, localIP, iface); err != nil {
+		conn.Close()
+		return nil, err
+	}
+	return conn, nil
+}
+
+// JoinMulticast joins group on the interface address, independent of routing.
+func (u *UDPConn) JoinMulticast(group net.IP, localIP net.IP) error {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.closed {
+		return fmt.Errorf("connection closed")
+	}
+	iface, err := multicastInterface(localIP)
+	if err != nil {
+		return err
+	}
+	if err := joinMulticast(u.conn, group, localIP, iface); err != nil {
+		return err
+	}
+	if u.multicastInterfaces == nil {
+		u.multicastInterfaces = make(map[string]*net.Interface)
+	}
+	u.multicastInterfaces[localIP.String()] = iface
+	return nil
+}
+
+// LeaveMulticast leaves group on the interface address.
+func (u *UDPConn) LeaveMulticast(group net.IP, localIP net.IP) error {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.closed {
+		return fmt.Errorf("connection closed")
+	}
+	iface, ok := u.multicastInterfaces[localIP.String()]
+	if !ok {
+		var err error
+		iface, err = multicastInterface(localIP)
+		if err != nil {
+			return err
+		}
+	}
+	if err := leaveMulticast(u.conn, group, localIP, iface); err != nil {
+		return err
+	}
+	delete(u.multicastInterfaces, localIP.String())
+	return nil
 }
 
 // Write sends data to a remote address
@@ -127,6 +192,7 @@ func (u *UDPConn) Close() error {
 	}
 	u.closed = true
 	conn := u.conn
+	u.multicastInterfaces = nil
 	u.mu.Unlock()
 	return conn.Close()
 }
@@ -137,7 +203,3 @@ func (u *UDPConn) IsClosed() bool {
 	defer u.mu.Unlock()
 	return u.closed
 }
-
-// Note: Multicast group operations (JoinGroup, LeaveGroup, SetInterface, SetTTL, SetLoopback)
-// are handled by the underlying net.ListenMulticastUDP and are not directly exposed
-// on net.UDPConn. Use NewUDPMulticast for multicast connections.

@@ -1,11 +1,12 @@
 package lan
 
 import (
-	"errors"
 	"fmt"
 	"net"
 	"net/netip"
+	"runtime"
 
+	"github.com/czz/movian-go/internal/networking/addrfallback"
 	"golang.org/x/net/ipv4"
 )
 
@@ -20,8 +21,7 @@ type Interface struct {
 // Interfaces lists the interfaces a Probe reaches the LAN through.
 func Interfaces() ([]Interface, error) {
 	ifis, err := net.Interfaces()
-	if err != nil {
-		// Android denies the netlink dump net.Interfaces needs.
+	if err != nil || runtime.GOOS == "android" && len(ifis) == 0 {
 		return fallbackInterfaces(err)
 	}
 	return probeInterfaces(ifis, (*net.Interface).Addrs), nil
@@ -97,40 +97,20 @@ func Listen(ifc Interface) (*net.UDPConn, error) {
 // would use to reach each probe destination. Connecting a UDP socket
 // sends nothing.
 func fallbackInterfaces(cause error) ([]Interface, error) {
-	return sourceInterfaces(cause, func(dst string) (net.Addr, error) {
-		c, err := net.Dial("udp4", dst)
-		if err != nil {
-			return nil, err
-		}
-		defer c.Close()
-		return c.LocalAddr(), nil
-	})
+	return sourceInterfaces(cause, addrfallback.RoutedLocalAddr)
 }
 
 // sourceInterfaces builds an Interface, without an index, for each
 // distinct usable source address that localAddr reports for the probe
 // destinations. When there is none, the error carries cause.
 func sourceInterfaces(cause error, localAddr func(dst string) (net.Addr, error)) ([]Interface, error) {
-	var out []Interface
-	seen := map[netip.Addr]bool{}
-	for _, dst := range []string{"224.0.0.251:5353", "239.255.255.250:3702", "192.0.2.1:9"} {
-		la, err := localAddr(dst)
-		if err != nil {
-			continue
-		}
-		ua, ok := la.(*net.UDPAddr)
-		if !ok {
-			continue
-		}
-		addr, ok := netip.AddrFromSlice(ua.IP.To4())
-		if !ok || addr.IsUnspecified() || addr.IsLoopback() || seen[addr] {
-			continue
-		}
-		seen[addr] = true
-		out = append(out, Interface{Name: addr.String(), Addr: addr})
+	addresses, err := addrfallback.SourceAddresses(cause, localAddr)
+	if err != nil {
+		return nil, err
 	}
-	if len(out) == 0 {
-		return nil, errors.Join(cause, errors.New("source-address fallback found no address"))
+	out := make([]Interface, 0, len(addresses))
+	for _, addr := range addresses {
+		out = append(out, Interface{Name: addr.String(), Addr: addr})
 	}
 	return out, nil
 }

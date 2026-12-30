@@ -81,9 +81,12 @@ type MGPPClient struct {
 	pm                    *prop.PropManager
 	store                 *htsmsg.Store
 	netIfMgr              *ifaddr.NetIfAddrManager
+	ts                    *trace.TraceSystem
 	getNetInterfaces      func() ([]netcore.NetIF, error)
 	httpServerPort        int
 	finished              bool
+
+	multicastJoined map[string]struct{}
 }
 
 // mgppInterface — C: stpp_interface_t (stpp.c:1391-1398). Per-interface
