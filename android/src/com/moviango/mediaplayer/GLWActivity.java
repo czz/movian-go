@@ -82,12 +82,29 @@ public class GLWActivity extends Activity implements VideoRendererProvider {
         setContentView(mRoot);
     }
 
+    // Android 9 may reject a backgrounded onStart; catch it and retry on focus.
+    private void startCoreService() {
+        try {
+            startService(new Intent(this, CoreService.class));
+        } catch (IllegalStateException e) {
+            Log.w("Movian", "CoreService start refused", e);
+        }
+    }
+
     @Override
     protected void onStart() {
         super.onStart();
+        startCoreService();
         mStarted = true;
         // Immediately if the core is ready, else when it becomes ready.
         CoreBoot.runWhenReady(mReadyRunnable);
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus)
+            startCoreService();
     }
 
     @Override
@@ -113,7 +130,6 @@ public class GLWActivity extends Activity implements VideoRendererProvider {
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
 
         Tv.attach(this);
-        startService(new Intent(this, CoreService.class));
     }
 
     public boolean onKeyUp(int keyCode, KeyEvent event) {
