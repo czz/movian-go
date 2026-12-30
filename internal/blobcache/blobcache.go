@@ -234,7 +234,8 @@ func (bc *BlobCache) lookupItem(dk uint64) *blobcacheItem {
 // C: blobcache_file.c:415-488
 func (bc *BlobCache) Put(key, stash string, buf *Buf, maxage int, etag string, mtime time.Time, flags int) int {
 	dk := digestKey(key, stash)
-	dc := digestContent(buf.Ptr)
+	data := buf.Ptr[:buf.Size]
+	dc := digestContent(data)
 	now := uint32(time.Now().Unix())
 
 	if len(etag) > 255 {
@@ -262,9 +263,16 @@ func (bc *BlobCache) Put(key, stash string, buf *Buf, maxage int, etag string, m
 		return 1
 	}
 
+	// The flush thread runs asynchronously. Keep the caller's mutable
+	// buffer out of the queue so parsers cannot change the cache payload.
+	cached := &Buf{
+		Ptr:         slices.Clone(data),
+		Size:        buf.Size,
+		ContentType: buf.ContentType,
+	}
 	bf := &blobcacheFlush{
 		bfKeyHash: dk,
-		bfBuf:     buf,
+		bfBuf:     cached,
 	}
 	bc.flushQueueTailInsert(bf)
 	bc.cacheCond.Signal()
@@ -353,22 +361,10 @@ func (bc *BlobCache) Get(key, stash string, pad int, ignoreExpiry *bool, etagp *
 	dk := digestKey(key, stash)
 
 	bc.cacheLock.Lock()
-
 	var p *blobcacheItem
-	var q **blobcacheItem
-
-	if bc.state == bcStateStopping {
-		p = nil
-	} else {
-		q = &bc.hashVector[dk&ItemHashMask]
-		for p = *q; p != nil; p = *q {
-			if p.biKeyHash == dk {
-				break
-			}
-			q = &p.biLink
-		}
+	if bc.state != bcStateStopping {
+		p = bc.lookupItem(dk)
 	}
-
 	if p == nil {
 		bc.cacheLock.Unlock()
 		return nil
@@ -379,45 +375,20 @@ func (bc *BlobCache) Get(key, stash string, pad int, ignoreExpiry *bool, etagp *
 	expired := now > p.biExpiry && clockOk
 
 	if expired && ignoreExpiry == nil {
-		// bad: remove item
-		*q = p.biLink
+		bc.dropItemLocked(p)
 		bc.cacheLock.Unlock()
 		return nil
 	}
 
 	// Search flush queue from tail (TAILQ_FOREACH_REVERSE)
-	bf := bc.flushQueueReverseFind(p.biKeyHash)
-	var b *Buf
-	if bf != nil {
-		b = bf.bfBuf
-	}
-
-	if b == nil {
-		filename := bc.makeFilename(p.biKeyHash, false)
-		bc.cacheLock.Unlock()
-		data, err := os.ReadFile(filename)
-		if err != nil {
-			bc.cacheLock.Lock()
-			*q = p.biLink
-			bc.cacheLock.Unlock()
-			return nil
-		}
-		if len(data) != int(p.biSize)+int(p.biContentTypeLen) {
-			os.Remove(filename)
-			bc.cacheLock.Lock()
-			*q = p.biLink
-			bc.cacheLock.Unlock()
-			return nil
-		}
-
+	if bf := bc.flushQueueReverseFind(p.biKeyHash); bf != nil {
+		b := bf.bfBuf
 		if mtimep != nil {
 			*mtimep = time.Unix(int64(p.biModtime), 0)
 		}
 		if etagp != nil {
 			*etagp = p.biEtag
 		}
-
-		bc.cacheLock.Lock()
 		if bc.state == bcStateRun {
 			p.biLastaccess = now
 		}
@@ -425,36 +396,115 @@ func (bc *BlobCache) Get(key, stash string, pad int, ignoreExpiry *bool, etagp *
 		if ignoreExpiry != nil {
 			*ignoreExpiry = expired
 		}
+		result := &Buf{
+			Ptr:         make([]byte, b.Size+pad),
+			Size:        b.Size,
+			ContentType: b.ContentType,
+		}
+		copy(result.Ptr, b.Ptr[:b.Size])
 		bc.cacheLock.Unlock()
+		return result
+	}
 
-		b = &Buf{
-			Ptr:  make([]byte, int(p.biSize)+pad),
-			Size: int(p.biSize),
-		}
-		offset := 0
-		if p.biContentTypeLen > 0 {
-			b.ContentType = string(data[:p.biContentTypeLen])
-			offset = int(p.biContentTypeLen)
-		}
-		copy(b.Ptr, data[offset:offset+int(p.biSize)])
-		return b
+	keyHash := p.biKeyHash
+	size := p.biSize
+	contentTypeLen := p.biContentTypeLen
+	contentHash := p.biContentHash
+	etag := p.biEtag
+	modtime := p.biModtime
+	filename := bc.makeFilename(keyHash, false)
+	bc.cacheLock.Unlock()
+
+	data, err := os.ReadFile(filename)
+	if err != nil || len(data) != int(size)+int(contentTypeLen) {
+		bc.dropItemIfUnchanged(keyHash, p, size, contentHash)
+		return nil
+	}
+
+	offset := int(contentTypeLen)
+	content := data[offset:]
+	if digestContent(content) != contentHash {
+		bc.dropItemIfUnchanged(keyHash, p, size, contentHash)
+		return nil
 	}
 
 	if mtimep != nil {
-		*mtimep = time.Unix(int64(p.biModtime), 0)
+		*mtimep = time.Unix(int64(modtime), 0)
 	}
 	if etagp != nil {
-		*etagp = p.biEtag
+		*etagp = etag
 	}
+
+	bc.cacheLock.Lock()
 	if bc.state == bcStateRun {
-		p.biLastaccess = now
+		if current := bc.lookupItem(keyHash); current == p &&
+			current.biSize == size && current.biContentHash == contentHash {
+			current.biLastaccess = now
+			bc.indexDirty = true
+		}
 	}
-	bc.indexDirty = true
 	if ignoreExpiry != nil {
 		*ignoreExpiry = expired
 	}
 	bc.cacheLock.Unlock()
-	return b
+
+	result := &Buf{
+		Ptr:         make([]byte, int(size)+pad),
+		Size:        int(size),
+		ContentType: string(data[:offset]),
+	}
+	copy(result.Ptr, content)
+	return result
+}
+
+// dropItemLocked removes an indexed blob and updates size accounting.
+// The cache lock must be held by the caller.
+func (bc *BlobCache) dropItemLocked(p *blobcacheItem) {
+	q := &bc.hashVector[p.biKeyHash&ItemHashMask]
+	for current := *q; current != nil; current = *q {
+		if current == p {
+			bc.currentCacheSize -= uint64(current.biSize)
+			*q = current.biLink
+			bc.flushQueueRemoveKey(current.biKeyHash)
+			bc.pruneItem(current)
+			bc.indexDirty = true
+			return
+		}
+		q = &current.biLink
+	}
+}
+
+// flushQueueRemoveKey removes pending writes for an invalidated cache item.
+func (bc *BlobCache) flushQueueRemoveKey(keyHash uint64) {
+	var previous *blobcacheFlush
+	for current := bc.flushQueueHead; current != nil; {
+		next := current.bfLink
+		if current.bfKeyHash == keyHash {
+			if previous == nil {
+				bc.flushQueueHead = next
+			} else {
+				previous.bfLink = next
+			}
+			if bc.flushQueueTail == current {
+				bc.flushQueueTail = previous
+			}
+			current.bfLink = nil
+		} else {
+			previous = current
+		}
+		current = next
+	}
+}
+
+// dropItemIfUnchanged removes the entry only if it still describes the
+// bytes that were read outside the cache lock.
+func (bc *BlobCache) dropItemIfUnchanged(keyHash uint64, expected *blobcacheItem, size uint32, contentHash uint64) {
+	bc.cacheLock.Lock()
+	if current := bc.lookupItem(keyHash); current == expected &&
+		current.biSize == size && current.biContentHash == contentHash {
+		bc.dropItemLocked(current)
+	}
+	bc.cacheLock.Unlock()
 }
 
 // GetMeta retrieves metadata for a cached blob.
