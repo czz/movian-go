@@ -234,7 +234,8 @@ func (bc *BlobCache) lookupItem(dk uint64) *blobcacheItem {
 // C: blobcache_file.c:415-488
 func (bc *BlobCache) Put(key, stash string, buf *Buf, maxage int, etag string, mtime time.Time, flags int) int {
 	dk := digestKey(key, stash)
-	dc := digestContent(buf.Ptr)
+	data := buf.Ptr[:buf.Size]
+	dc := digestContent(data)
 	now := uint32(time.Now().Unix())
 
 	if len(etag) > 255 {
@@ -262,9 +263,16 @@ func (bc *BlobCache) Put(key, stash string, buf *Buf, maxage int, etag string, m
 		return 1
 	}
 
+	// The flush thread runs asynchronously. Keep the caller's mutable
+	// buffer out of the queue so parsers cannot change the cache payload.
+	cached := &Buf{
+		Ptr:         slices.Clone(data),
+		Size:        buf.Size,
+		ContentType: buf.ContentType,
+	}
 	bf := &blobcacheFlush{
 		bfKeyHash: dk,
-		bfBuf:     buf,
+		bfBuf:     cached,
 	}
 	bc.flushQueueTailInsert(bf)
 	bc.cacheCond.Signal()
@@ -389,7 +397,12 @@ func (bc *BlobCache) Get(key, stash string, pad int, ignoreExpiry *bool, etagp *
 	bf := bc.flushQueueReverseFind(p.biKeyHash)
 	var b *Buf
 	if bf != nil {
-		b = bf.bfBuf
+		b = &Buf{
+			Ptr:         make([]byte, bf.bfBuf.Size+pad),
+			Size:        bf.bfBuf.Size,
+			ContentType: bf.bfBuf.ContentType,
+		}
+		copy(b.Ptr, bf.bfBuf.Ptr[:bf.bfBuf.Size])
 	}
 
 	if b == nil {
