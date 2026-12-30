@@ -15,6 +15,7 @@ type NetAddr struct {
 // NetIF represents a network interface
 type NetIF struct {
 	Name     string
+	Flags    net.Flags
 	IPv4Addr [4]byte
 	IPv4Mask [4]byte
 }
@@ -228,7 +229,8 @@ func NetGetInterfaces() ([]NetIF, error) {
 			}
 
 			ni := NetIF{
-				Name: iface.Name,
+				Name:  iface.Name,
+				Flags: iface.Flags,
 			}
 			copy(ni.IPv4Addr[:], ip4)
 

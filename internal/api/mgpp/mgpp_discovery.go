@@ -35,21 +35,24 @@ func NewMGPPClient(pm *prop.PropManager, settingsMgr *settingscore.SettingsManag
 	}
 
 	return &MGPPClient{
-		controller:    true,
-		controllee:    true,
-		settingsMgr:   settingsMgr,
-		serviceSystem: ss,
-		instanceID:    instanceID,
-		multicastAddr: "239.255.255.250:42000",
-		pm:            pm,
-		store:         store,
-		netIfMgr:      netIfMgr,
+		controller:       true,
+		controllee:       true,
+		settingsMgr:      settingsMgr,
+		serviceSystem:    ss,
+		instanceID:       instanceID,
+		multicastAddr:    "239.255.255.250:42000",
+		pm:               pm,
+		store:            store,
+		netIfMgr:         netIfMgr,
+		getNetInterfaces: netcore.NetGetInterfaces,
 	}
 }
 
 // SetHTTPServerPort sets the HTTP server port for STPP discovery announcements.
 func (c *MGPPClient) SetHTTPServerPort(port int) {
+	c.mu.Lock()
 	c.httpServerPort = port
+	c.mu.Unlock()
 }
 
 // NewMgpp initializes an STPP connection (C: stpp_init / ws connection
@@ -97,13 +100,14 @@ func MgppFini(mgpp *Mgpp) {
 func (c *MGPPClient) StartDiscovery() {
 	// Load or generate instance ID from storage
 	if c.store != nil {
-		if storedID := c.store.GetStr("stpp", "id"); storedID != "" {
+		storedID := c.store.GetStr("stpp", "id")
+		if decoded, err := hex.DecodeString(storedID); err == nil && len(decoded) == 16 {
 			c.mu.Lock()
 			c.instanceID = storedID
 			c.mu.Unlock()
 		} else {
 			c.mu.Lock()
-			c.store.Set("stpp", "id", htsmsg.HmfStr, c.instanceID)
+			_ = c.store.Set("stpp", "id", htsmsg.HmfStr, c.instanceID)
 			c.mu.Unlock()
 		}
 	}
@@ -113,7 +117,7 @@ func (c *MGPPClient) StartDiscovery() {
 	if global != nil {
 		app := c.pm.CreateMulti(global, "app")
 		if app != nil {
-			systemname := app.CreateString("systemname", "")
+			systemname := c.pm.CreateEx(app, "systemname", nil, false, false)
 			if systemname != nil {
 				c.systemnameSub = systemname.Subscribe(c.setSystemname, nil, 0)
 			}
@@ -207,8 +211,12 @@ func (c *MGPPClient) Broadcast(count int) {
 // name(32) | type(32). Returns nil while stpp_system_name is unset.
 func (c *MGPPClient) buildMessage() []byte {
 	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.buildMessageLocked()
+}
+
+func (c *MGPPClient) buildMessageLocked() []byte {
 	name := c.systemName
-	c.mu.Unlock()
 	if name == "" {
 		return nil // C: if(stpp_system_name == NULL) return -1
 	}
@@ -249,6 +257,9 @@ func (c *MGPPClient) buildMessage() []byte {
 // conn to dst (multicast when nil).
 func (c *MGPPClient) mgppSend(conn *udp.UDPConn, dst *net.UDPAddr) {
 	msg := c.buildMessage()
+	if conn == nil {
+		return
+	}
 	if msg == nil {
 		return
 	}
@@ -262,7 +273,10 @@ func (c *MGPPClient) mgppSend(conn *udp.UDPConn, dst *net.UDPAddr) {
 
 // mgppVerifyPacket — C: stpp_verify_packet (stpp.c:1496-1502).
 func (c *MGPPClient) mgppVerifyPacket(data []byte) bool {
-	idBytes, _ := hex.DecodeString(c.instanceID)
+	c.mu.Lock()
+	instanceID := c.instanceID
+	c.mu.Unlock()
+	idBytes, _ := hex.DecodeString(instanceID)
 	var myID [16]byte
 	copy(myID[:], idBytes)
 	// C: size < sizeof(stppmsg_t) || magic != "STPP" ||
@@ -279,8 +293,12 @@ func (c *MGPPClient) mgppMulticastInput(data []byte, remoteAddr *net.UDPAddr) {
 	if c.mgppVerifyPacket(data) {
 		return
 	}
-	if data[21]&0x1 != 0 && c.controllee { // C: STPP_ROLE_CONTROLLER
-		c.mgppSend(c.multicastConn, remoteAddr)
+	c.mu.Lock()
+	controllee := c.controllee
+	multicastConn := c.multicastConn
+	c.mu.Unlock()
+	if data[21]&0x1 != 0 && controllee { // C: STPP_ROLE_CONTROLLER
+		c.mgppSend(multicastConn, remoteAddr)
 	}
 	c.mgppUDPInput(data, remoteAddr)
 }
@@ -302,6 +320,9 @@ func (c *MGPPClient) mgppUDPInput(data []byte, remoteAddr *net.UDPAddr) {
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.finished {
+		return
+	}
 
 	var sc *mgppControllee
 	for _, x := range c.controllees {
@@ -343,11 +364,15 @@ func (c *MGPPClient) mgppUDPInput(data []byte, remoteAddr *net.UDPAddr) {
 	if sc.timeout != nil {
 		sc.timeout.Stop()
 	}
-	sc.timeout = time.AfterFunc(60*time.Second, func() {
+	var timeout *time.Timer
+	timeout = time.AfterFunc(60*time.Second, func() {
 		c.mu.Lock()
-		c.mgppControlleeDestroyLocked(sc)
+		if sc.timeout == timeout {
+			c.mgppControlleeDestroyLocked(sc)
+		}
 		c.mu.Unlock()
 	})
+	sc.timeout = timeout
 }
 
 // mgppControlleeDestroyLocked — C: stpp_controllee_destroy (stpp.c:1509-1515).
@@ -396,7 +421,16 @@ func udpReadLoop(conn *udp.UDPConn, stop <-chan struct{},
 // interface every 20s while controllee is enabled.
 func (c *MGPPClient) mgppPeriodic(si *mgppInterface) {
 	c.mgppSend(si.conn, nil)
-	if c.controllee { // C: keep announcing
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	si.timer = nil
+	if c.finished || !c.controllee {
+		return
+	}
+	select {
+	case <-si.stopped:
+		return
+	default:
 		si.timer = time.AfterFunc(20*time.Second, func() { c.mgppPeriodic(si) })
 	}
 }
@@ -414,23 +448,31 @@ func (c *MGPPClient) netifUpdate() {
 
 	// C: if(stpp_fd_mc == NULL) bind multicast + join group
 	if c.multicastConn == nil {
-		conn, err := udp.NewUDPMulticast("239.255.255.250", 42000, nil)
-		if err != nil {
-			c.mu.Unlock()
-			return
+		addr, err := net.ResolveUDPAddr("udp", c.multicastAddr)
+		if err == nil && addr.IP != nil {
+			conn, err := udp.NewUDPMulticast(addr.IP.String(), addr.Port, nil)
+			if err == nil {
+				c.multicastConn = conn
+				go udpReadLoop(conn, nil, c.mgppMulticastInput)
+			}
 		}
-		c.multicastConn = conn
-		go udpReadLoop(conn, nil, c.mgppMulticastInput)
 	}
 	c.mu.Unlock()
 
-	nis, err := netcore.NetGetInterfaces()
+	nis, err := c.getNetInterfaces()
 	if err != nil {
 		return
 	}
 
+	announcements := make([]struct {
+		conn *udp.UDPConn
+		msg  []byte
+	}, 0)
 	c.mu.Lock()
-	defer c.mu.Unlock()
+	if c.finished {
+		c.mu.Unlock()
+		return
+	}
 
 	// C: mark all interfaces, unmark those still present
 	for _, si := range c.interfaces {
@@ -438,6 +480,11 @@ func (c *MGPPClient) netifUpdate() {
 	}
 
 	for _, ni := range nis {
+		if ni.Flags&net.FlagUp == 0 || ni.Flags&net.FlagRunning == 0 ||
+			ni.Flags&net.FlagLoopback != 0 || ni.IPv4Addr == [4]byte{} {
+			continue
+		}
+
 		var si *mgppInterface
 		for _, x := range c.interfaces {
 			if bytes.Equal(x.myAddr, ni.IPv4Addr[:]) {
@@ -464,7 +511,12 @@ func (c *MGPPClient) netifUpdate() {
 		c.interfaces = slices.Insert(c.interfaces, 0, si)
 
 		// C: stpp_send(si->si_af, NULL); timer armed at 1s then 20s
-		c.mgppSend(conn, nil)
+		if msg := c.buildMessageLocked(); msg != nil {
+			announcements = append(announcements, struct {
+				conn *udp.UDPConn
+				msg  []byte
+			}{conn: conn, msg: msg})
+		}
 		go udpReadLoop(conn, si.stopped, c.mgppUnicastInput)
 		si.timer = time.AfterFunc(time.Second, func() { c.mgppPeriodic(si) })
 	}
@@ -483,6 +535,13 @@ func (c *MGPPClient) netifUpdate() {
 		kept = append(kept, si)
 	}
 	c.interfaces = kept
+	c.mu.Unlock()
+
+	if addr, err := net.ResolveUDPAddr("udp", c.multicastAddr); err == nil {
+		for _, announcement := range announcements {
+			announcement.conn.Write(announcement.msg, addr)
+		}
+	}
 }
 
 // DiscoverFini finalizes STPP discovery
@@ -539,6 +598,13 @@ func (c *MGPPClient) DiscoverFini() {
 func (c *MGPPClient) SetControllee(on bool) {
 	c.mu.Lock()
 	c.controllee = on
+	if on && !c.finished {
+		for _, si := range c.interfaces {
+			if si.timer == nil {
+				si.timer = time.AfterFunc(20*time.Second, func() { c.mgppPeriodic(si) })
+			}
+		}
+	}
 	c.mu.Unlock()
 	c.Broadcast(1)
 }

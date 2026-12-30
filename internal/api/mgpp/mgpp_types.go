@@ -9,6 +9,7 @@ import (
 	"github.com/czz/movian-go/internal/backend/core"
 	"github.com/czz/movian-go/internal/htsmsg"
 	"github.com/czz/movian-go/internal/mgpp"
+	netcore "github.com/czz/movian-go/internal/networking/core"
 	httpnet "github.com/czz/movian-go/internal/networking/http"
 	"github.com/czz/movian-go/internal/networking/ifaddr"
 	"github.com/czz/movian-go/internal/networking/udp"
@@ -80,6 +81,7 @@ type MGPPClient struct {
 	pm                    *prop.PropManager
 	store                 *htsmsg.Store
 	netIfMgr              *ifaddr.NetIfAddrManager
+	getNetInterfaces      func() ([]netcore.NetIF, error)
 	httpServerPort        int
 	finished              bool
 }

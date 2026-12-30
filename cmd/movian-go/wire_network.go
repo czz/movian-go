@@ -580,7 +580,7 @@ func wireNetwork(ctx *appContext, gc *gconf.T) {
 			ctx.netIfMgr = ifaddr.NewNetIfAddrManager(ctx.asyncIO)
 		}
 		ctx.mgppClient = mgpp.NewMGPPClient(ctx.propManager, settingsManager,
-			ctx.serviceSystem, nil, ctx.netIfMgr)
+			ctx.serviceSystem, ctx.store, ctx.netIfMgr)
 		ctx.mgppClient.SetHTTPServerPort(httpPort)
 		ctx.mgppClient.StartDiscovery()
 		ctx.mgppClient.CreateSettings(settingsManager)
@@ -643,6 +643,13 @@ func wireNetwork(ctx *appContext, gc *gconf.T) {
 
 	// C: init_group(INIT_GROUP_ASYNCIO, ...) — runs INSIDE asyncio_thread
 	// via asyncio.InitGroupHook (wired above); nothing to do here.
+
+	// Start the shared interface monitor only after all subscribers are registered.
+	if ctx.netIfMgr != nil {
+		if err := ctx.netIfMgr.StartNetworkMonitor(context.Background()); err != nil {
+			traceSystem.Error("Network", "Interface monitor failed to start: %v", err)
+		}
+	}
 
 	// Initialize pending action channel for HTTP /api/input/action/ endpoint
 }

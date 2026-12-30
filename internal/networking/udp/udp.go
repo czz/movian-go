@@ -73,32 +73,33 @@ func NewUDPMulticast(multicastAddr string, port int, iface *net.Interface) (*UDP
 // Write sends data to a remote address
 func (u *UDPConn) Write(data []byte, remoteAddr *net.UDPAddr) (int, error) {
 	u.mu.Lock()
-	defer u.mu.Unlock()
-
 	if u.closed {
+		u.mu.Unlock()
 		return 0, fmt.Errorf("connection closed")
 	}
-
 	if remoteAddr == nil {
-		if u.remoteAddr == nil {
-			return 0, fmt.Errorf("no remote address specified")
-		}
 		remoteAddr = u.remoteAddr
 	}
+	conn := u.conn
+	u.mu.Unlock()
 
-	return u.conn.WriteToUDP(data, remoteAddr)
+	if remoteAddr == nil {
+		return 0, fmt.Errorf("no remote address specified")
+	}
+	return conn.WriteToUDP(data, remoteAddr)
 }
 
 // Read reads data from the connection
 func (u *UDPConn) Read(buf []byte) (int, *net.UDPAddr, error) {
 	u.mu.Lock()
-	defer u.mu.Unlock()
-
 	if u.closed {
+		u.mu.Unlock()
 		return 0, nil, fmt.Errorf("connection closed")
 	}
+	conn := u.conn
+	u.mu.Unlock()
 
-	n, addr, err := u.conn.ReadFromUDP(buf)
+	n, addr, err := conn.ReadFromUDP(buf)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -108,21 +109,26 @@ func (u *UDPConn) Read(buf []byte) (int, *net.UDPAddr, error) {
 // SetReadTimeout sets the read timeout
 func (u *UDPConn) SetReadTimeout(timeout time.Duration) error {
 	u.mu.Lock()
-	defer u.mu.Unlock()
-	return u.conn.SetReadDeadline(time.Now().Add(timeout))
+	if u.closed {
+		u.mu.Unlock()
+		return fmt.Errorf("connection closed")
+	}
+	conn := u.conn
+	u.mu.Unlock()
+	return conn.SetReadDeadline(time.Now().Add(timeout))
 }
 
 // Close closes the UDP connection
 func (u *UDPConn) Close() error {
 	u.mu.Lock()
-	defer u.mu.Unlock()
-
 	if u.closed {
+		u.mu.Unlock()
 		return nil
 	}
-
 	u.closed = true
-	return u.conn.Close()
+	conn := u.conn
+	u.mu.Unlock()
+	return conn.Close()
 }
 
 // IsClosed returns true if the connection is closed
