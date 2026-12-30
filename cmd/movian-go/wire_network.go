@@ -345,6 +345,7 @@ func wireNetwork(ctx *appContext, gc *gconf.T) {
 		// below).
 		if ctx.netIfMgr == nil {
 			ctx.netIfMgr = ifaddr.NewNetIfAddrManager(ctx.asyncIO)
+			ctx.netIfMgr.SetTraceSystem(traceSystem)
 		}
 		ctx.smbEngine = smbdisc.Start(context.Background(), smbdisc.Config{
 			Services:       ctx.serviceSystem,
@@ -555,6 +556,7 @@ func wireNetwork(ctx *appContext, gc *gconf.T) {
 		if !ctx.gconf.DisableUPnP {
 			if ctx.netIfMgr == nil {
 				ctx.netIfMgr = ifaddr.NewNetIfAddrManager(ctx.asyncIO)
+				ctx.netIfMgr.SetTraceSystem(traceSystem)
 			}
 			upnpSys := upnp.NewSystem(httpPort, ctx.httpServer, ctx.serviceSystem,
 				settingsManager, ctx.propManager, ctx.backendSystem,
@@ -578,9 +580,10 @@ func wireNetwork(ctx *appContext, gc *gconf.T) {
 	if ctx.mgppClient == nil {
 		if ctx.netIfMgr == nil {
 			ctx.netIfMgr = ifaddr.NewNetIfAddrManager(ctx.asyncIO)
+			ctx.netIfMgr.SetTraceSystem(traceSystem)
 		}
 		ctx.mgppClient = mgpp.NewMGPPClient(ctx.propManager, settingsManager,
-			ctx.serviceSystem, nil, ctx.netIfMgr)
+			ctx.serviceSystem, ctx.store, ctx.netIfMgr, traceSystem)
 		ctx.mgppClient.SetHTTPServerPort(httpPort)
 		ctx.mgppClient.StartDiscovery()
 		ctx.mgppClient.CreateSettings(settingsManager)
@@ -643,6 +646,13 @@ func wireNetwork(ctx *appContext, gc *gconf.T) {
 
 	// C: init_group(INIT_GROUP_ASYNCIO, ...) — runs INSIDE asyncio_thread
 	// via asyncio.InitGroupHook (wired above); nothing to do here.
+
+	// Start the shared interface monitor only after all subscribers are registered.
+	if ctx.netIfMgr != nil {
+		if err := ctx.netIfMgr.StartNetworkMonitor(context.Background()); err != nil {
+			traceSystem.Error("Network", "Interface monitor failed to start: %v", err)
+		}
+	}
 
 	// Initialize pending action channel for HTTP /api/input/action/ endpoint
 }

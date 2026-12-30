@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"os"
 	"sync"
 
@@ -113,6 +114,10 @@ func doShutdown(ctx *appContext, exitCode int) {
 
 	// Finalize notifications
 	notifications.NotificationsFini(ctx.notifMgr)
+
+	if ctx.netIfMgr != nil {
+		_ = ctx.netIfMgr.StopNetworkMonitor(context.Background())
+	}
 
 	// C: asyncio_shutdown → asyncio_do_shutdown → fini_group(INIT_GROUP_ASYNCIO)
 	//    (asyncio_posix.c:678) — runs ssdp_shutdown (byebye) et al.
