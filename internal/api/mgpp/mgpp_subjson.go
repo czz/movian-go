@@ -16,7 +16,7 @@ func mgppSubJSONAddChild(sub *MgppSubscription, hc *httpnet.HTTPConnection,
 	p *prop.Prop, before *prop.Prop) {
 	var b uint32
 	if before != nil {
-		b = spGet(before, sub).ID
+		b = spID(spGet(before, sub))
 	}
 	sp := mgppPropertyExport(sub, p, true)
 	msg := fmt.Sprintf("[5,%d,%d,[%d]]", sub.ID, b, sp.ID)
@@ -29,7 +29,7 @@ func mgppSubJSONAddChilds(sub *MgppSubscription, hc *httpnet.HTTPConnection,
 	pv []*prop.Prop, before *prop.Prop) {
 	var b uint32
 	if before != nil {
-		b = spGet(before, sub).ID
+		b = spID(spGet(before, sub))
 	}
 	var out strings.Builder
 	fmt.Fprintf(&out, "[5,%d,%d,[", sub.ID, b)
@@ -64,15 +64,7 @@ func mgppSubJSONDelChild(sub *MgppSubscription, hc *httpnet.HTTPConnection,
 func mgppSubJSONMoveChild(sub *MgppSubscription, hc *httpnet.HTTPConnection,
 	p *prop.Prop, before *prop.Prop) {
 	sp := spGet(p, sub)
-	var b *MgppProp
-	if before != nil {
-		b = spGet(before, sub)
-	}
-	var bid uint32
-	if b != nil {
-		bid = b.ID
-	}
-	msg := fmt.Sprintf("[7,%d,%d,%d]", sub.ID, sp.ID, bid)
+	msg := fmt.Sprintf("[7,%d,%d,%d]", sub.ID, spID(sp), spID(spGet(before, sub)))
 	hc.WebSocketSend(1, []byte(msg), len(msg))
 }
 

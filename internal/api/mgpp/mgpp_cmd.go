@@ -150,6 +150,13 @@ func spGet(p *prop.Prop, sub *MgppSubscription) *MgppProp {
 	return sp
 }
 
+func spID(sp *MgppProp) uint32 {
+	if sp == nil {
+		return 0
+	}
+	return sp.ID
+}
+
 // ssClearProps unexports all props in a per-subscription list.
 // C: ss_clear_props (stpp.c:239) — prop_tag_clear + unexport each.
 func ssClearProps(sub *MgppSubscription, dirMode bool) {
@@ -171,6 +178,11 @@ func ssClearProps(sub *MgppSubscription, dirMode bool) {
 
 // MgppHandleJSON handles STPP JSON messages
 func MgppHandleJSON(mgpp *Mgpp, msg *htsmsg.HTSMsg) error {
+	mgpp.stateMu.Lock()
+	defer mgpp.stateMu.Unlock()
+	if mgpp.closed {
+		return fmt.Errorf("connection closed")
+	}
 	if msg == nil {
 		return fmt.Errorf("nil message")
 	}
@@ -215,17 +227,25 @@ func MgppHandleJSON(mgpp *Mgpp, msg *htsmsg.HTSMsg) error {
 }
 
 // MgppHandleBinary handles STPP binary messages
-func MgppHandleBinary(mgpp *Mgpp, client *MGPPClient, data []byte) error {
+func MgppHandleBinary(mgpp *Mgpp, runningInstance *[16]byte, data []byte) error {
+	mgpp.stateMu.Lock()
+	defer mgpp.stateMu.Unlock()
+	if mgpp.closed {
+		return fmt.Errorf("connection closed")
+	}
 	if len(data) < 1 {
 		return fmt.Errorf("data too short")
 	}
 
 	cmd := data[0]
 	data = data[1:]
+	if cmd != MGPPCmdHello && !mgpp.HelloedOK {
+		return fmt.Errorf("binary command before hello")
+	}
 
 	switch cmd {
 	case MGPPCmdHello:
-		return mgppHandleHello(mgpp, client, data)
+		return mgppHandleHello(mgpp, runningInstance, data)
 
 	case MGPPCmdSubscribe:
 		return mgppHandleBinarySub(mgpp, data)
@@ -260,7 +280,7 @@ func MgppHandleBinary(mgpp *Mgpp, client *MGPPClient, data []byte) error {
 }
 
 // MgppSendHello sends a hello message
-func MgppSendHello(mgpp *Mgpp, client *MGPPClient) error {
+func MgppSendHello(mgpp *Mgpp, runningInstance *[16]byte) error {
 	if mgpp.Conn == nil {
 		return fmt.Errorf("no connection")
 	}
@@ -269,9 +289,10 @@ func MgppSendHello(mgpp *Mgpp, client *MGPPClient) error {
 	buf := make([]byte, 1+1+16+1)
 	buf[0] = MGPPCmdHello
 	buf[1] = MGPPVersion
-	// Add instance ID (hex decoded to bytes)
-	instanceBytes, _ := hex.DecodeString(client.instanceID)
-	copy(buf[2:18], instanceBytes)
+	// C: running_instance is zero-filled until it is available.
+	if runningInstance != nil {
+		copy(buf[2:18], runningInstance[:])
+	}
 	buf[18] = 0 // flags
 
 	// Send via websocket
@@ -279,8 +300,13 @@ func MgppSendHello(mgpp *Mgpp, client *MGPPClient) error {
 	return nil
 }
 
+const mgppMaxSetPathComponents = 1024
+
 // MgppSet sets a property value
 func MgppSet(mgpp *Mgpp, propRef int, path string, value any) error {
+	if strings.Count(path, ".") >= mgppMaxSetPathComponents {
+		return fmt.Errorf("SET path exceeds %d components", mgppMaxSetPathComponents)
+	}
 	mgpp.mu.Lock()
 	defer mgpp.mu.Unlock()
 
@@ -346,6 +372,7 @@ func mgppResolvePropRefLocked(mgpp *Mgpp, propRef int) any {
 
 // mgppCmdSub handles subscribe command
 func mgppCmdSub(mgpp *Mgpp, id uint32, propRef int, path string, flags uint16, nameVec []string, notifyFunc func(*MgppSubscription, any, ...any)) error {
+	flags &^= prop.SubFlagInternal
 	mgpp.mu.Lock()
 	defer mgpp.mu.Unlock()
 
@@ -433,11 +460,26 @@ func mgppCmdSub(mgpp *Mgpp, id uint32, propRef int, path string, flags uint16, n
 		subArgs = append(subArgs, prop.SubOrigins{Props: origins})
 	}
 	propSub := targetProp.Subscribe(func(opaque any, event prop.EventType, args ...any) {
-		notifyFunc(sub, int(event), args...)
+		mgpp.runSubscriptionCallback(sub, notifyFunc, int(event), args...)
 	}, sub, subArgs...)
 	sub.Sub = propSub
 
 	return nil
+}
+
+// runSubscriptionCallback runs a notification under stateMu, dropping it after MgppFini or unsubscribe.
+func (mgpp *Mgpp) runSubscriptionCallback(
+	sub *MgppSubscription,
+	notifyFunc func(*MgppSubscription, any, ...any),
+	event any,
+	args ...any,
+) {
+	mgpp.stateMu.Lock()
+	defer mgpp.stateMu.Unlock()
+	if mgpp.closed || !sub.Active {
+		return
+	}
+	notifyFunc(sub, event, args...)
 }
 
 // ssDestroy destroys a subscription.
@@ -490,7 +532,7 @@ func mgppCmdSet(mgpp *Mgpp, propRef int, path string, field *htsmsg.HTSMsgField)
 }
 
 // mgppHandleHello handles hello command in binary mode
-func mgppHandleHello(mgpp *Mgpp, client *MGPPClient, data []byte) error {
+func mgppHandleHello(mgpp *Mgpp, runningInstance *[16]byte, data []byte) error {
 	if len(data) < 2 {
 		return fmt.Errorf("hello data too short")
 	}
@@ -502,7 +544,7 @@ func mgppHandleHello(mgpp *Mgpp, client *MGPPClient, data []byte) error {
 
 	// flags := data[1]
 
-	if err := MgppSendHello(mgpp, client); err != nil {
+	if err := MgppSendHello(mgpp, runningInstance); err != nil {
 		return err
 	}
 	mgpp.HelloedOK = true

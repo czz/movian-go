@@ -258,15 +258,21 @@ func releaseSubOriginRefs(s *Subscription) {
 
 // GetFlags gets property flags
 func (pm *PropManager) Link(source *Prop, target *Prop, opaque any, fromSubscriptions bool, canBeAnonymous bool) int {
-	return pm.linkInternal(source, target, opaque, fromSubscriptions, canBeAnonymous, LinkSoft)
+	return pm.linkInternal(source, target, opaque, fromSubscriptions, canBeAnonymous, LinkSoft, false)
+}
+
+// linkProxySource links a proxied source to a local target for propWindow's
+// row projection. It never reparents or destroys the remote source.
+func (pm *PropManager) linkProxySource(source, target *Prop) int {
+	return pm.linkInternal(source, target, nil, false, false, LinkSoft, true)
 }
 
 // LinkHard establishes a hard link with xref.
 // C: prop_link_hard(src, dst, skipme) — hard = PROP_LINK_XREFED.
 func (pm *PropManager) LinkHard(source *Prop, target *Prop, opaque any, hard int) int {
-	return pm.linkInternal(source, target, opaque, false, false, hard)
+	return pm.linkInternal(source, target, opaque, false, false, hard, false)
 }
-func (pm *PropManager) linkInternal(source *Prop, target *Prop, opaque any, fromSubscriptions bool, canBeAnonymous bool, hard int) int {
+func (pm *PropManager) linkInternal(source *Prop, target *Prop, opaque any, fromSubscriptions bool, canBeAnonymous bool, hard int, allowProxySource bool) int {
 	if source == nil || target == nil {
 		return -1
 	}
@@ -285,28 +291,38 @@ func (pm *PropManager) linkInternal(source *Prop, target *Prop, opaque any, from
 	// Check for zombie/destroyed props (C: PROP_ZOMBIE check)
 	source.mu.RLock()
 	srcDestroyed := source.destroyed
-	srcProxy := source.propType == PropTypeProxy
 	source.mu.RUnlock()
 	target.mu.RLock()
 	dstDestroyed := target.destroyed
-	dstProxy := target.propType == PropTypeProxy
 	target.mu.RUnlock()
+	srcProxyOrigin := terminalProxyOriginator(source)
+	dstProxyOrigin := terminalProxyOriginator(target)
+	srcEndsInProxy := srcProxyOrigin != nil
+	dstEndsInProxy := dstProxyOrigin != nil
 	if srcDestroyed || dstDestroyed {
 		return -1
 	}
 
-	// C: prop_link_exl (prop_core.c:4838-4846) —
-	// both PROP_PROXY → prop_proxy_link(src, dst); mixed → abort().
-	if srcProxy && dstProxy {
-		// C: prop_proxy_link is a printf("not implemeted") stub upstream.
+	// C: prop_link_exl (prop_core.c:4838-4846) aborts on mixed links.
+	// Keep the ordinary API fail-closed; propWindow opts into the only
+	// supported direction because it projects a remote row into a local view.
+	if srcEndsInProxy && dstEndsInProxy {
 		if pm.logCallback != nil {
-			pm.logCallback("prop_proxy_link not implemeted")
+			pm.logCallback("cannot link two proxied properties")
 		}
-		return 0
+		return -1
 	}
-	if srcProxy || dstProxy {
-		// C: prints both trees then abort()s.
-		panic("Linking a proxied property with a non-proxied one is mind-boggling difficult")
+	if srcEndsInProxy && (!allowProxySource || srcProxyOrigin != source) {
+		if pm.logCallback != nil {
+			pm.logCallback("cannot link a proxied source with a local target outside propWindow")
+		}
+		return -1
+	}
+	if dstEndsInProxy {
+		if pm.logCallback != nil {
+			pm.logCallback("cannot link a local property to a proxied target")
+		}
+		return -1
 	}
 
 	// If target already has an originator, unlink it first.

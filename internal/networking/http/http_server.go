@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"crypto/sha1"
 	"encoding/base64"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -52,24 +53,45 @@ type WebSocketCallbackRemoved func(pathOpaque any)
 
 // HTTPConnection represents an HTTP connection
 type HTTPConnection struct {
-	conn         net.Conn
-	reader       *bufio.Reader
-	writer       *bufio.Writer
-	path         *HTTPPath
-	opaque       any
-	remoteAddr   string
-	localAddr    string
-	headers      HTTPHeaders
-	args         map[string]string
-	postData     []byte
-	responseHdrs HTTPHeaders
-	version      int  // C: hc_version — HTTP_VERSION_1_0 / HTTP_VERSION_1_1
-	keepAlive    bool // C: hc_keep_alive
-	mu           sync.Mutex
-	closed       bool
-	replySent    bool
-	replyCond    *sync.Cond
+	conn            net.Conn
+	reader          *bufio.Reader
+	writer          *bufio.Writer
+	path            *HTTPPath
+	opaque          any
+	remoteAddr      string
+	localAddr       string
+	headers         HTTPHeaders
+	args            map[string]string
+	postData        []byte
+	responseHdrs    HTTPHeaders
+	version         int  // C: hc_version — HTTP_VERSION_1_0 / HTTP_VERSION_1_1
+	keepAlive       bool // C: hc_keep_alive
+	mu              sync.Mutex
+	closed          bool
+	replySent       bool
+	replyCond       *sync.Cond
+	wsMu            sync.Mutex
+	wsQueue         []wsFrame
+	wsQueueHead     int
+	wsQueueBytes    int
+	wsNotify        chan struct{}
+	wsWriterDone    chan struct{}
+	wsClosed        bool
+	wsCloseDeadline time.Time
 }
+
+type wsFrame struct {
+	data  []byte
+	size  int
+	close bool
+}
+
+const (
+	maxWebSocketQueueBytes = 16 * 1024 * 1024
+	webSocketFrameOverhead = 128
+	webSocketWriteTimeout  = 30 * time.Second
+	webSocketCloseTimeout  = 2 * time.Second
+)
 
 // C: http.h HTTP_VERSION_1_0 / HTTP_VERSION_1_1
 const (
@@ -117,11 +139,10 @@ func NewTestHTTPConnection(args map[string]string) (*HTTPConnection, net.Conn) {
 	return hc, clientConn
 }
 
-// ConnClose closes the underlying connection. Used for test cleanup.
+// ConnClose stops the WebSocket writer, may wait up to 2 seconds to drain queued frames,
+// and closes the connection.
 func (hc *HTTPConnection) ConnClose() {
-	if hc.conn != nil {
-		hc.conn.Close()
-	}
+	hc.closeWebSocketQueue()
 }
 
 // SetTestPostData sets the postData field for testing purposes.
@@ -394,15 +415,152 @@ func (hc *HTTPConnection) HTTPSetResponseHdr(name string, value string) {
 	hc.responseHdrs.HTTPHeaderAdd(name, value, false)
 }
 
-// WebSocketSend sends WebSocket data over the connection
-func (hc *HTTPConnection) WebSocketSend(opcode int, data []byte, len int) {
+// WebSocketSend queues WebSocket data without waiting for the client.
+func (hc *HTTPConnection) WebSocketSend(opcode int, data []byte, length int) {
 	if hc.conn == nil {
 		return
 	}
-	frame := websocket.BuildWebSocketFrame(true, opcode, data[:len], false)
-	hc.mu.Lock()
-	defer hc.mu.Unlock()
-	hc.conn.Write(frame)
+
+	frameSize := length + webSocketFrameOverhead
+	hc.wsMu.Lock()
+	if hc.wsClosed {
+		hc.wsMu.Unlock()
+		return
+	}
+	if hc.wsQueueBytes > 0 && frameSize > maxWebSocketQueueBytes-hc.wsQueueBytes {
+		hc.wsClosed = true
+		hc.wsCloseDeadline = time.Now().Add(webSocketCloseTimeout)
+		_ = hc.conn.SetWriteDeadline(hc.wsCloseDeadline)
+		hc.signalWebSocketWriterLocked()
+		hc.wsMu.Unlock()
+		return
+	}
+
+	if hc.wsWriterDone == nil {
+		hc.wsNotify = make(chan struct{}, 1)
+		hc.wsWriterDone = make(chan struct{})
+		go hc.webSocketWriter()
+	}
+	hc.compactWebSocketQueueLocked()
+	hc.wsQueue = append(hc.wsQueue, wsFrame{
+		data:  websocket.BuildWebSocketFrame(true, opcode, data[:length], false),
+		size:  frameSize,
+		close: opcode == 8,
+	})
+	hc.wsQueueBytes += frameSize
+	if opcode == 8 {
+		hc.wsClosed = true
+		hc.wsCloseDeadline = time.Now().Add(webSocketCloseTimeout)
+		_ = hc.conn.SetWriteDeadline(hc.wsCloseDeadline)
+	}
+	hc.signalWebSocketWriterLocked()
+	hc.wsMu.Unlock()
+}
+
+func (hc *HTTPConnection) compactWebSocketQueueLocked() {
+	if hc.wsQueueHead == 0 {
+		return
+	}
+	pending := len(hc.wsQueue) - hc.wsQueueHead
+	if pending == 0 {
+		hc.wsQueue = nil
+		hc.wsQueueHead = 0
+		return
+	}
+	if hc.wsQueueHead >= len(hc.wsQueue)/2 {
+		copy(hc.wsQueue, hc.wsQueue[hc.wsQueueHead:])
+		clear(hc.wsQueue[pending:])
+		hc.wsQueue = hc.wsQueue[:pending]
+		hc.wsQueueHead = 0
+	}
+}
+
+func (hc *HTTPConnection) signalWebSocketWriterLocked() {
+	select {
+	case hc.wsNotify <- struct{}{}:
+	default:
+	}
+}
+
+// closeWebSocketQueue stops accepting frames, lets the writer drain the queue,
+// and bounds shutdown even when the peer has stopped reading.
+func (hc *HTTPConnection) closeWebSocketQueue() {
+	hc.wsMu.Lock()
+	hc.wsClosed = true
+	if hc.wsCloseDeadline.IsZero() {
+		hc.wsCloseDeadline = time.Now().Add(webSocketCloseTimeout)
+	}
+	done := hc.wsWriterDone
+	if done != nil {
+		if hc.conn != nil {
+			_ = hc.conn.SetWriteDeadline(hc.wsCloseDeadline)
+		}
+		hc.signalWebSocketWriterLocked()
+	}
+	hc.wsMu.Unlock()
+
+	if done == nil {
+		if hc.conn != nil {
+			_ = hc.conn.Close()
+		}
+		return
+	}
+	<-done
+}
+
+func (hc *HTTPConnection) webSocketWriter() {
+	defer func() {
+		hc.wsMu.Lock()
+		hc.wsClosed = true
+		hc.wsQueue = nil
+		hc.wsQueueHead = 0
+		hc.wsQueueBytes = 0
+		hc.wsMu.Unlock()
+		_ = hc.conn.Close()
+		close(hc.wsWriterDone)
+	}()
+
+	for {
+		hc.wsMu.Lock()
+		if hc.wsQueueHead == len(hc.wsQueue) {
+			if hc.wsClosed {
+				hc.wsMu.Unlock()
+				return
+			}
+			hc.wsQueue = nil
+			hc.wsQueueHead = 0
+			notify := hc.wsNotify
+			hc.wsMu.Unlock()
+			<-notify
+			continue
+		}
+
+		frame := hc.wsQueue[hc.wsQueueHead]
+		hc.wsQueue[hc.wsQueueHead] = wsFrame{}
+		hc.wsQueueHead++
+		deadline := time.Now().Add(webSocketWriteTimeout)
+		if !hc.wsCloseDeadline.IsZero() && hc.wsCloseDeadline.Before(deadline) {
+			deadline = hc.wsCloseDeadline
+		}
+		err := hc.conn.SetWriteDeadline(deadline)
+		hc.wsMu.Unlock()
+		if err != nil {
+			return
+		}
+		if _, err := hc.conn.Write(frame.data); err != nil {
+			return
+		}
+		hc.wsMu.Lock()
+		hc.wsQueueBytes -= frame.size
+		if hc.wsQueueHead == len(hc.wsQueue) {
+			hc.wsQueue = nil
+			hc.wsQueueHead = 0
+		}
+		hc.wsMu.Unlock()
+		if frame.close {
+			return
+		}
+	}
 }
 
 // Listen starts the HTTP server on the specified port
@@ -459,7 +617,6 @@ func (s *HTTPServer) Close() {
 	s.wsMu.Lock()
 	for hc := range s.wsConns {
 		hc.WebSocketSend(8, []byte{0x03, 0xE9}, 2) // 1001 Going Away
-		hc.conn.Close()
 	}
 	s.wsMu.Unlock()
 
@@ -795,7 +952,7 @@ func (s *HTTPServer) handleWebSocketFrames(hc *HTTPConnection) {
 		if hc.path.wsFini != nil {
 			hc.path.wsFini(hc, hc.opaque)
 		}
-		hc.conn.Close()
+		hc.closeWebSocketQueue()
 	}()
 
 	missedPongs := 0
@@ -853,11 +1010,11 @@ func (s *HTTPServer) handleWebSocketFrames(hc *HTTPConnection) {
 			if _, err := io.ReadFull(hc.reader, ext[:]); err != nil {
 				return
 			}
-			payloadLen = int(ext[0])<<56 | int(ext[1])<<48 | int(ext[2])<<40 | int(ext[3])<<32 |
-				int(ext[4])<<24 | int(ext[5])<<16 | int(ext[6])<<8 | int(ext[7])
-			if payloadLen > 10*1024*1024 {
+			length := binary.BigEndian.Uint64(ext[:])
+			if length > 10*1024*1024 {
 				return
 			}
+			payloadLen = int(length)
 		}
 
 		// Read masking key

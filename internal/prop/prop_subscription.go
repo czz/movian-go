@@ -280,13 +280,18 @@ func (pm *PropManager) SendExtEvent(p *Prop, e ExtEvent) {
 		// If proxyConn doesn't implement ProxyExtEventSender, fall through
 	}
 
-	// C: follow hp_originator chain to root
+	// C: follow hp_originator chain to root. Read each link while holding
+	// that property's lock; the next property has its own mutex.
 	root := p
-	root.mu.RLock()
-	for root.originator != nil {
-		root = root.originator
+	for root != nil {
+		root.mu.RLock()
+		originator := root.originator
+		root.mu.RUnlock()
+		if originator == nil {
+			break
+		}
+		root = originator
 	}
-	root.mu.RUnlock()
 
 	root.mu.RLock()
 	subsCopy := make([]*Subscription, len(root.valueSubs))

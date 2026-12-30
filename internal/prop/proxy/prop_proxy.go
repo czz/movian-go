@@ -33,6 +33,10 @@ import (
 	propcore "github.com/czz/movian-go/internal/prop"
 )
 
+// STPP carries remote images and property values larger than plugin frames,
+// so its frame and assembled-message cap is independent of the 10 MiB limit.
+const maxProxyWebSocketPayloadSize = 64 * 1024 * 1024
+
 // STPP protocol constants (C: src/api/stpp.h)
 const (
 	MGPPVersion = 3
@@ -141,14 +145,17 @@ type ProxyConnection struct {
 	httpState int              // C: ppc_http_state
 	ws        wsState          // C: ppc_ws
 
-	subs     []*propcore.Subscription                             // C: ppc_subs (LIST)
-	subTally int                                                  // C: ppc_subscription_tally
-	subTrees map[*propcore.Subscription]map[uint32]*propcore.Prop // C: s->hps_prop_tree
-	meta     map[*propcore.Prop]*proxyMeta                        // per-prop bookkeeping
+	subs       []*propcore.Subscription                             // C: ppc_subs (LIST)
+	subTally   int                                                  // C: ppc_subscription_tally
+	subTrees   map[*propcore.Subscription]map[uint32]*propcore.Prop // C: s->hps_prop_tree
+	subTargets map[*propcore.Subscription]*propcore.Prop            // local prop receiving this subscription's notifications
+	meta       map[*propcore.Prop]*proxyMeta                        // per-prop bookkeeping
 
-	imageCond  *sync.Cond   // C: ppc_image_cond (bound to ppc.mu)
-	imageReqs  []*imageReq  // C: ppc_image_requests
-	imageReqID atomic.Int32 // C: ppc_image_req_id_generator (atomic)
+	imageCond      *sync.Cond   // C: ppc_image_cond (bound to ppc.mu)
+	imageReqs      []*imageReq  // C: ppc_image_requests
+	imageReqID     atomic.Int32 // C: ppc_image_req_id_generator (atomic)
+	dead           bool
+	handshakeTimer asyncio.Timer
 }
 
 // NewProxyConnection is C's prop_proxy_connect (prop_proxy.c:844-869).
@@ -157,8 +164,10 @@ type ProxyConnection struct {
 func NewProxyConnection(aio *asyncio.AsyncIO, url string, status *propcore.Prop) *ProxyConnection {
 	ppc := &ProxyConnection{refCount: 1, aio: aio}
 	ppc.imageCond = sync.NewCond(&ppc.mu)
+	ppc.handshakeTimer.Setup(aio, ppcHandshakeTimeout, ppc)
 	ppc.outq.HtsbufQueueSetup(0)
 	ppc.subTrees = make(map[*propcore.Subscription]map[uint32]*propcore.Prop)
+	ppc.subTargets = make(map[*propcore.Subscription]*propcore.Prop)
 	ppc.meta = make(map[*propcore.Prop]*proxyMeta)
 
 	hostname := make([]byte, 256)
@@ -201,16 +210,14 @@ func (ppc *ProxyConnection) Release() {
 	if atomic.AddInt32(&ppc.refCount, -1) != 0 {
 		return
 	}
-	if ppc.conn != nil {
-		ppc.aio.RunTask(ppcDelFD, ppc.conn)
-	}
-	ppc.ws.packet = nil // C: free(ppc->ppc_ws.packet)
+	ppc.aio.RunTask(ppcReleaseTask, ppc)
 	// C: prop_ref_dec(ppc->ppc_error) / ppc_closepage — Go GC handles
 }
 
-// ppcDelFD is C's ppc_del_fd (asyncio task).
-func ppcDelFD(aux any) {
-	asyncio.DelFD(aux.(*asyncio.AsyncIOFD))
+func ppcReleaseTask(aux any) {
+	ppc := aux.(*ProxyConnection)
+	ppc.disconnect(false)
+	ppc.ws.packet = nil // C: free(ppc->ppc_ws.packet)
 }
 
 // Close is C's prop_proxy_close.
@@ -233,6 +240,7 @@ func (ppc *ProxyConnection) GetRoot() *propcore.Prop {
 // The C `reconnect` parameter is unused — once disconnected the
 // connection stays dead.
 func (ppc *ProxyConnection) disconnect(reconnect bool) {
+	ppc.handshakeTimer.Disarm()
 	if ppc.conn != nil {
 		asyncio.DelFD(ppc.conn)
 		ppc.conn = nil
@@ -241,6 +249,7 @@ func (ppc *ProxyConnection) disconnect(reconnect bool) {
 
 	ppc.mu.Lock()
 	defer ppc.mu.Unlock()
+	ppc.dead = true
 	ppc.conn = nil
 	for _, ppi := range ppc.imageReqs {
 		ppi.done = true
@@ -300,6 +309,7 @@ func ppcConnect(aux any, status asyncio.DNSStatus, data any) {
 		if s, ok := data.(string); ok {
 			ppc.setError(s)
 		}
+		ppc.disconnect(false)
 		ppc.Release()
 		return
 	default:
@@ -307,6 +317,7 @@ func ppcConnect(aux any, status asyncio.DNSStatus, data any) {
 	}
 	if na == nil {
 		ppc.setError("DNS resolution failed")
+		ppc.disconnect(false)
 		ppc.Release()
 		return
 	}
@@ -324,12 +335,19 @@ func ppcConnected(aux any, err string) {
 		ppc.disconnect(false)
 		return
 	}
-	req := "GET /api/mgpp HTTP/1.1\r\n" +
+	ppc.handshakeTimer.ArmDeltaSec(10)
+	req := "GET /api/stpp HTTP/1.1\r\n" +
 		"Connection: Upgrade\r\n" +
 		"Upgrade: websocket\r\n" +
 		"Sec-WebSocket-Key: 1\r\n" +
 		"\r\n"
 	ppc.conn.Send([]byte(req), len(req), 0)
+}
+
+func ppcHandshakeTimeout(aux any) {
+	ppc := aux.(*ProxyConnection)
+	ppc.setError("Websocket handshake timeout")
+	ppc.disconnect(false)
 }
 
 // setError is C's prop_set_string(ppc->ppc_error, ...) — nil-safe.
@@ -357,7 +375,7 @@ func (ppc *ProxyConnection) sendHello() {
 func httpReadLine(q *misc.HtsbufQueue) (string, bool, bool) {
 	l := q.Find(0xa)
 	if l == -1 {
-		return "", false, false
+		return "", false, q.Len() >= 10000
 	}
 	if l >= 10000 {
 		return "", false, true // C: return (void *)-1
@@ -453,6 +471,9 @@ func wsParse(q *misc.HtsbufQueue, cb func(opaque any, opcode int, data []byte) i
 			length = int64(binary.BigEndian.Uint64(hdr[2:]))
 			hoff = 10
 		}
+		if opcode >= 8 && (fin == 0 || length > 125) {
+			return 1
+		}
 
 		var m []byte
 		if hdr[1]&0x80 != 0 {
@@ -463,7 +484,11 @@ func wsParse(q *misc.HtsbufQueue, cb func(opaque any, opcode int, data []byte) i
 			hoff += 4
 		}
 
-		if int64(q.Len()) < int64(hoff)+length {
+		// Reject before queue arithmetic or payload allocation.
+		if length < 0 || length > maxProxyWebSocketPayloadSize {
+			return 1
+		}
+		if length > int64(q.Len()-hoff) {
 			return 0
 		}
 		q.Drop(hoff)
@@ -493,6 +518,9 @@ func wsParse(q *misc.HtsbufQueue, cb func(opaque any, opcode int, data []byte) i
 		}
 		if opcode != 0 {
 			ws.opcode = opcode
+		}
+		if len(d) > maxProxyWebSocketPayloadSize-len(ws.packet) {
+			return 1
 		}
 		ws.packet = append(ws.packet, d...)
 		if fin == 0 {
@@ -544,7 +572,8 @@ func (ppc *ProxyConnection) wsInputHello(data []byte) int {
 	}
 	if data[0] != MGPPVersion {
 		ppc.setError(fmt.Sprintf("Incompatible version %d", data[0]))
-		return -1
+		ppc.disconnect(false)
+		return 0
 	}
 	data = data[1:]
 	if len(data) < 16 {
@@ -552,9 +581,11 @@ func (ppc *ProxyConnection) wsInputHello(data []byte) int {
 	}
 	if len(proxyDeps.runningInstance) >= 16 && string(data[:16]) == string(proxyDeps.runningInstance[:16]) {
 		ppc.setError("Refusing connection to myself")
-		return -1
+		ppc.disconnect(false)
+		return 0
 	}
 	// uint8_t flags = data[16]; (unused in C)
+	ppc.handshakeTimer.Disarm()
 	ppc.mu.Lock()
 	ppc.wsOpen = 2
 	ppc.sendq()
@@ -767,7 +798,7 @@ func (ppc *ProxyConnection) wsInputNotify(data []byte) {
 		if p != nil {
 			victims = append(victims, p)
 		}
-		notify(propcore.EventDelChild, p, s.GetValueProp())
+		notify(propcore.EventDelChild, p, ppc.notificationTargetLocked(s))
 
 	case MGPPMoveChild:
 		if len(data) < 4 {
@@ -780,7 +811,7 @@ func (ppc *ProxyConnection) wsInputNotify(data []byte) {
 		}
 		// C: PROP_MOVE_CHILD with hpn_prop + hpn_prop_extra — Go
 		// convention: prop = moved child, args = (parent, before).
-		notify(propcore.EventMoveChild, p, s.GetValueProp(), before)
+		notify(propcore.EventMoveChild, p, ppc.notificationTargetLocked(s), before)
 
 	case MGPPSelectChild:
 		if len(data) != 4 {
@@ -789,23 +820,25 @@ func (ppc *ProxyConnection) wsInputNotify(data []byte) {
 		p := ppc.findPropOnSubLocked(s, rd32LE(data))
 		// Track selection on the subscribed dir so local receivers
 		// computing PROP_ADD_SELECTED flags see consistent state.
-		if vp := s.GetValueProp(); vp != nil {
-			vp.SetSelectedChild(p)
+		parent := ppc.notificationTargetLocked(s)
+		if parent != nil {
+			parent.SetSelectedChild(p)
 		}
-		notify(propcore.EventSelectChild, p, s.GetValueProp())
+		notify(propcore.EventSelectChild, p, parent)
 
 	case MGPPAddChildSelected:
 		if len(data) != 4 {
 			break
 		}
 		p := ppc.propProxyMake(rd32LE(data), s, nil, nil)
-		if vp := s.GetValueProp(); vp != nil {
-			vp.SetSelectedChild(p)
+		parent := ppc.notificationTargetLocked(s)
+		if parent != nil {
+			parent.SetSelectedChild(p)
 		}
 		// C: PROP_ADD_CHILD with hpn_flags = PROP_ADD_SELECTED — Go
 		// receivers recompute the flag from parent.selectedChild, so the
 		// selectedChild assignment above carries the flag semantics.
-		notify(propcore.EventAddChild, p, s.GetValueProp())
+		notify(propcore.EventAddChild, p, parent)
 
 	case MGPPValueProp:
 		if len(data) != 4 {
@@ -933,6 +966,16 @@ func (ppc *ProxyConnection) findPropOnSubLocked(s *propcore.Subscription, id uin
 	return nil
 }
 
+// notificationTargetLocked returns the local property subscribed through
+// s when the server has not supplied a separate value property.
+// Must be called with ppc.mu held.
+func (ppc *ProxyConnection) notificationTargetLocked(s *propcore.Subscription) *propcore.Prop {
+	if value := s.GetValueProp(); value != nil {
+		return value
+	}
+	return ppc.subTargets[s]
+}
+
 // collectPropsOnSubLocked detaches all props from the sub's tree
 // (C: ppc_destroy_props_on_sub's RB_REMOVE loop) and appends them to
 // victims for the caller to Destroy0 after releasing ppc.mu
@@ -962,6 +1005,10 @@ func (ppc *ProxyConnection) ProxySubscribe(s *propcore.Subscription, value *prop
 	s.SetValueProp(nil)
 	ppc.subs = slices.Insert(ppc.subs, 0, s)
 	ppc.subTrees[s] = make(map[uint32]*propcore.Prop)
+	if ppc.subTargets == nil {
+		ppc.subTargets = make(map[*propcore.Subscription]*propcore.Prop)
+	}
+	ppc.subTargets[s] = value
 
 	ppc.subTally++
 	s.SetProxySubID(uint32(ppc.subTally))
@@ -982,7 +1029,9 @@ func (ppc *ProxyConnection) ProxySubscribe(s *propcore.Subscription, value *prop
 	data[0] = MGPPCmdSubscribe
 	wr32LE(data[1:], s.GetProxySubID())
 	wr32LE(data[5:], value.GetProxyID())
-	wr16LE(data[9:], uint16(s.GetHpsFlags()&0xffff))
+	// INTERNAL controls local dispatch. On the C version it makes the server
+	// send a direct child-vector event, which its STPP encoder does not handle.
+	wr16LE(data[9:], uint16(s.GetHpsFlags()&0xffff&^propcore.SubFlagInternal))
 	ptr := 11
 	for _, e := range pfx {
 		data[ptr] = byte(len(e))
@@ -1001,6 +1050,7 @@ func (ppc *ProxyConnection) ProxyUnsubscribe(s *propcore.Subscription) {
 	ppc.mu.Lock()
 	victims := ppc.collectPropsOnSubLocked(s, nil)
 	delete(ppc.subTrees, s)
+	delete(ppc.subTargets, s)
 	for i, x := range ppc.subs {
 		if x == s {
 			ppc.subs = slices.Delete(ppc.subs, i, i+1)
@@ -1074,11 +1124,16 @@ func (ppc *ProxyConnection) sendProp(p *propcore.Prop, q *misc.HtsbufQueue) {
 	var b [4]byte
 	wr32LE(b[:], p.GetProxyID())
 	q.Append(b[:])
-	if m := ppc.meta[p]; m != nil {
-		for _, e := range m.pfx {
-			q.AppendByte(byte(len(e)))
-			q.Append([]byte(e))
-		}
+	ppc.mu.Lock()
+	m := ppc.meta[p]
+	var pfx []string
+	if m != nil {
+		pfx = slices.Clone(m.pfx)
+	}
+	ppc.mu.Unlock()
+	for _, e := range pfx {
+		q.AppendByte(byte(len(e)))
+		q.Append([]byte(e))
 	}
 	q.AppendByte(0)
 }
@@ -1140,15 +1195,6 @@ func (ppc *ProxyConnection) ProxySetInt(p *propcore.Prop, v int) {
 	defer ppc.mu.Unlock()
 	ppc.sendQueue(&q)
 }
-
-// ProxySetURI — C has NO prop_proxy_set_uri: prop_set_uri on a PROP_PROXY
-// prop takes the normal local path (a type-corrupting quirk). Go routes
-// URIValue through the ProxySetter iface, so we send the defined
-// STPP_SET_URI wire op instead (documented divergence — the least-bad
-// semantic; the C quirk silently corrupts the proxy prop's type).
-// C: there is no prop_proxy_set_uri — prop_set_uri_exl on a PROP_PROXY is
-// refused by prop_clean (prop_core.c:1843), so no URI set ever reaches
-// the wire.
 
 // ProxySetVoid is C's prop_proxy_set_void (prop_proxy.c:1406-1414).
 func (ppc *ProxyConnection) ProxySetVoid(p *propcore.Prop) {
@@ -1246,24 +1292,12 @@ func (ppc *ProxyConnection) ProxyDestroy(p *propcore.Prop) {
 // Serializes the event onto the wire; unsupported types are dropped with
 // a diagnostic (C: "Can't serialize event %d").
 func (ppc *ProxyConnection) ProxySendExtEvent(p *propcore.Prop, e propcore.ExtEvent) {
-	var et event.EventType
-	var base *event.Event
-	switch v := e.(type) {
-	case *event.Event:
-		et, base = v.Type, v
-	case *event.EventActionVector:
-		et, base = v.Type, &v.Event
-	case *event.EventPayload:
-		et, base = v.Type, &v.Event
-	case *event.EventOpenURL:
-		et, base = v.Type, &v.Event
-	case *event.EventPlayTrack:
-		et, base = v.Type, &v.Event
-	case *event.EventSelectTrack:
-		et, base = v.Type, &v.Event
-	default:
+	concrete := event.ConcreteOf(e)
+	base := event.BaseEvent(concrete)
+	if base == nil {
 		return
 	}
+	et := base.Type
 
 	var q misc.HtsbufQueue
 	q.HtsbufQueueSetup(0)
@@ -1348,10 +1382,14 @@ func (ppc *ProxyConnection) ProxySendExtEvent(p *propcore.Prop, e propcore.ExtEv
 		// C: event_playtrack_t — flags + track + source + mode
 		var track, source *propcore.Prop
 		var mode int
-		if v, ok := e.(*event.EventPlayTrack); ok {
+		if v, ok := concrete.(*event.EventPlayTrack); ok {
 			track, _ = v.Track.(*propcore.Prop)
 			source, _ = v.Source.(*propcore.Prop)
 			mode = v.Mode
+		} else if base.PlayTrack != nil {
+			track, _ = base.PlayTrack.Track.(*propcore.Prop)
+			source, _ = base.PlayTrack.Source.(*propcore.Prop)
+			mode = base.PlayTrack.Mode
 		}
 		var flags byte
 		if source != nil {
@@ -1369,7 +1407,7 @@ func (ppc *ProxyConnection) ProxySendExtEvent(p *propcore.Prop, e propcore.ExtEv
 		// C: event_select_track_t — manual byte + id string
 		var manual bool
 		var id string
-		if v, ok := e.(*event.EventSelectTrack); ok {
+		if v, ok := concrete.(*event.EventSelectTrack); ok {
 			manual, id = v.Manual, v.ID
 		}
 		if manual {
@@ -1429,6 +1467,13 @@ func (ppc *ProxyConnection) ImageLoader(url string, imageMeta any,
 	}
 
 	ppc.mu.Lock()
+	if ppc.dead {
+		ppc.mu.Unlock()
+		if c != nil {
+			misc.CancellableUnbind(c, ppi)
+		}
+		return nil, errors.New("Connection lost")
+	}
 	ppc.imageReqs = slices.Insert(ppc.imageReqs, 0, ppi)
 	ppc.sendQueue(&q)
 	for !ppi.done {

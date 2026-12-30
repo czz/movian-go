@@ -68,6 +68,12 @@ func NewMgpp(pm *prop.PropManager, ts *trace.TraceSystem) *Mgpp {
 // C: stpp_fini (stpp.c:1233-1256) — ss_destroy on every subscription
 // (which unexports all props), then clears image requests.
 func MgppFini(mgpp *Mgpp) {
+	mgpp.stateMu.Lock()
+	defer mgpp.stateMu.Unlock()
+	if mgpp.closed {
+		return
+	}
+	mgpp.closed = true
 	mgpp.mu.Lock()
 	subs := make([]*MgppSubscription, 0, len(mgpp.Subscriptions))
 	for _, sub := range mgpp.Subscriptions {
@@ -81,10 +87,12 @@ func MgppFini(mgpp *Mgpp) {
 		ssDestroy(mgpp, sub)
 	}
 
-	// Clean up image requests (C: sir->sir_stpp = NULL)
+	// In-flight image workers retain the connection until they finish.
 	mgpp.mu.Lock()
 	for _, req := range mgpp.ImageReqs {
-		req.Mgpp = nil
+		if req.Cancel != nil {
+			req.Cancel()
+		}
 	}
 	mgpp.ImageReqs = nil
 	// C: free(stpp) — the whole stpp_t is released; all maps are gone.

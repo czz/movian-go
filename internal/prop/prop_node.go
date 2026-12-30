@@ -420,6 +420,16 @@ func (p *Prop) FindChild(name string) *Prop {
 // If followLinks is true, follows linkedTo (originator) at each step,
 // matching C's prop_subfind with follow_symlinks=1.
 func (p *Prop) ResolvePath(components []string, followLinks bool) *Prop {
+	return p.resolvePath(components, followLinks, true)
+}
+
+// ResolvePathNoIndex resolves named children while following links. Unlike
+// ResolvePath, it treats names beginning with "*N" as literal child names.
+func (p *Prop) ResolvePathNoIndex(components []string, followLinks bool) *Prop {
+	return p.resolvePath(components, followLinks, false)
+}
+
+func (p *Prop) resolvePath(components []string, followLinks, allowIndexing bool) *Prop {
 	if p == nil || len(components) == 0 {
 		return p
 	}
@@ -447,7 +457,7 @@ func (p *Prop) ResolvePath(components []string, followLinks bool) *Prop {
 		// (prop_core.c:2711-2724), used by /api/prop links for
 		// unnamed children.
 		var child *Prop
-		if len(name) > 1 && name[0] == '*' {
+		if allowIndexing && len(name) > 1 && name[0] == '*' {
 			idx, err := strconv.Atoi(name[1:])
 			if err == nil && idx >= 0 {
 				children := current.GetChildren()
