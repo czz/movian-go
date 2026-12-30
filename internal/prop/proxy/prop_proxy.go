@@ -1029,7 +1029,9 @@ func (ppc *ProxyConnection) ProxySubscribe(s *propcore.Subscription, value *prop
 	data[0] = MGPPCmdSubscribe
 	wr32LE(data[1:], s.GetProxySubID())
 	wr32LE(data[5:], value.GetProxyID())
-	wr16LE(data[9:], uint16(s.GetHpsFlags()&0xffff))
+	// INTERNAL controls local dispatch. On the C version it makes the server
+	// send a direct child-vector event, which its STPP encoder does not handle.
+	wr16LE(data[9:], uint16(s.GetHpsFlags()&0xffff&^propcore.SubFlagInternal))
 	ptr := 11
 	for _, e := range pfx {
 		data[ptr] = byte(len(e))

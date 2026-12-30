@@ -148,6 +148,37 @@ func (pm *PropManager) Move(prop *Prop, before *Prop) {
 	pm.SetParentEx(prop, parent, &SetParentOpaque{Before: before}, "")
 }
 
+// terminalProxyOriginator returns p's final originator when that chain ends
+// at a proxy. A local prop without a proxy at the end returns nil.
+func terminalProxyOriginator(p *Prop) *Prop {
+	for p != nil {
+		p.mu.RLock()
+		next := p.originator
+		isProxy := p.propType == PropTypeProxy
+		p.mu.RUnlock()
+		if next == nil {
+			if isProxy {
+				return p
+			}
+			return nil
+		}
+		p = next
+	}
+	return nil
+}
+
+// appendProxyOriginChain records local projected props that precede proxy,
+// matching Subfind's normal followSymlinks origin-chain ownership.
+func appendProxyOriginChain(p, proxy *Prop, originChain *[]*Prop) {
+	for p != nil && p != proxy {
+		*originChain = append(*originChain, p)
+		p.mu.RLock()
+		next := p.originator
+		p.mu.RUnlock()
+		p = next
+	}
+}
+
 // Follow resolves a link chain to the final originator prop.
 // C: prop_follow (prop_core.c) — walks hp_originator to the end and
 // returns a new reference. Go: returns the resolved prop (caller may
@@ -158,6 +189,18 @@ func (pm *PropManager) Move(prop *Prop, before *Prop) {
 func (pm *PropManager) Subfind(p *Prop, names []string, followSymlinks int,
 	allowIndexing int, originChain *[]*Prop) *Prop {
 	for i := range names {
+		if proxy := terminalProxyOriginator(p); proxy != nil {
+			if followSymlinks != 0 && originChain != nil {
+				appendProxyOriginChain(p, proxy, originChain)
+			}
+			proxy.mu.RLock()
+			proxyConn := proxy.proxyConn
+			proxy.mu.RUnlock()
+			if gb, ok := proxyConn.(ProxyByNamer); ok && gb != nil {
+				return gb.ProxyGetByName(proxy, names[i:], followSymlinks != 0)
+			}
+			return nil
+		}
 		// C: while(follow_symlinks && p->hp_originator != NULL)
 		//      { if(origin_chain) origin_chain[ocnum++] = p; p = p->hp_originator }
 		for followSymlinks != 0 && p != nil {

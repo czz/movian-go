@@ -1450,9 +1450,22 @@ func glwfCanSelectPrev(ec *glwViewEvalContext, self *Token, argv []*Token, argc 
 }
 
 // C: glwf_propWindow_dtor / glwf_propWindow (glw_view_eval.c:6802-6840)
+type glwPropWindowState struct {
+	source, output *propcore.Prop
+	start, length  int
+	window         interface{ Destroy() }
+}
+
+func (state *glwPropWindowState) destroy() {
+	state.window.Destroy()
+	glwDeps.pm.RefDec(state.source)
+	glwDeps.pm.RefDec(state.output)
+}
+
 func glwfPropWindowDtor(gr *glwRoot, self *Token) {
 	if self.tExtra != nil {
-		self.tExtra.(interface{ Destroy() }).Destroy()
+		self.tExtra.(*glwPropWindowState).destroy()
+		self.tExtra = nil
 	}
 }
 
@@ -1469,15 +1482,27 @@ func glwfPropWindow(ec *glwViewEvalContext, self *Token, argv []*Token, argc uin
 	if c == nil {
 		return -1
 	}
-	if self.tExtra != nil {
-		self.tExtra.(interface{ Destroy() }).Destroy()
+	start, length := token2int(ec, b), token2int(ec, c)
+	state, _ := self.tExtra.(*glwPropWindowState)
+	if state == nil || state.source != a.tProp || state.start != start || state.length != length {
+		if state != nil {
+			state.destroy()
+		}
+		output := glwDeps.pm.CreateRoot("")
+		state = &glwPropWindowState{
+			source: glwDeps.pm.RefInc(a.tProp),
+			output: glwDeps.pm.RefInc(output),
+			start:  start,
+			length: length,
+		}
+		state.window = glwDeps.pm.PropWindowCreate(output, a.tProp,
+			uint(start), uint(length), propcore.PropNFTakeDstOwnership)
+		self.tExtra = state
 	}
 	r := evalAlloc(self, ec, tokenPropertyRef)
-	r.tProp = glwDeps.pm.RefInc(glwDeps.pm.CreateRoot(""))
+	r.tProp = glwDeps.pm.RefInc(state.output)
 	ec.dynamicEval |= GLW_VIEW_EVAL_KEEP
 	evalPush(ec, r)
-	self.tExtra = glwDeps.pm.PropWindowCreate(r.tProp, a.tProp,
-		uint(token2int(ec, b)), uint(token2int(ec, c)), propcore.PropNFTakeDstOwnership)
 	return 0
 }
 
