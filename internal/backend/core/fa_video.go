@@ -13,7 +13,6 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"slices"
 	"strings"
 	"sync/atomic"
 
@@ -771,15 +770,27 @@ func (bs *BackendSystem) BeFilePlayvideo(url string, mp *mediacore.MediaPipe,
 		return bs.playDVD(url, mp)
 	}
 
-	// C: #if ENABLE_HLS — HLS playlist sniff
+	// C: #if ENABLE_HLS — HLS playlist sniff. Go checks a larger window
+	// because playlists with many EXT-X-MEDIA lines can put the variant
+	// tag beyond the C-compatible 1,023-byte limit.
 	if _, err := fileaccesscore.FASeek(fh, 0, io.SeekStart); err == nil {
-		buf := make([]byte, 1024)
-		// C: fa_read(fh, buf, sizeof(buf) - 1) — max 1023 so the
-		// "buffer full → read the rest" check below can trigger.
-		l, _ := fileaccesscore.FARead(fh, buf[:len(buf)-1])
-		if l > 10 && scanner.IsHLSPlaylist(buf[:l]) {
-			hlslist := slices.Clone(buf[:l])
-			if l == len(buf)-1 {
+		buf := make([]byte, 4096)
+		l := 0
+		// Some FA handles return negative counts or zero without EOF, invalid for io.ReadFull.
+		for l < len(buf) {
+			n, err := fileaccesscore.FARead(fh, buf[l:])
+			if n > 0 {
+				l += n
+			}
+			if n <= 0 || err != nil {
+				break
+			}
+		}
+		full := l == len(buf)
+		buf = buf[:l]
+		if l > 10 && scanner.IsHLSPlaylist(buf) {
+			hlslist := buf
+			if full {
 				// C: fa_read_to_htsbuf(&hq, fh, 100000)
 				rest, rerr := faReadAll(fh, 100000)
 				if rerr != nil {
@@ -795,6 +806,8 @@ func (bs *BackendSystem) BeFilePlayvideo(url string, mp *mediacore.MediaPipe,
 			return bs.hlsPlayExtm3u(hlslist, url, mp,
 				vq, vsl, &va)
 		}
+		// FALibavReopen skips its seek when the reader size is unknown.
+		_, _ = fileaccesscore.FASeek(fh, 0, io.SeekStart)
 	}
 
 	return bs.beFilePlayvideoFH(url, mp, vq, fh, &va)
