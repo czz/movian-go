@@ -40,6 +40,12 @@ widget(container_y, {
 	  });
 
           widget(icon, {
+            hidden: isVoid($self.hlsvSelected);
+	    source: "skin://icons/ic_videocam_48px.svg";
+	    alpha: iir($self.hlsvSelected, 4);
+            style: "NavSelectedText";
+	  });
+          widget(icon, {
 	    source: "skin://icons/ic_check_48px.svg";
 	    alpha: iir($self.url == $parent.media.audio.current, 4);
             style: "NavSelectedText";

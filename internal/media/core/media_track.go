@@ -740,24 +740,11 @@ func MpTrackMgrDestroy(mtm *MediaTrackMgr) {
 // track (sorted order if the current one is in the sorted set).
 func MpTrackMgrNextTrack(mtm *MediaTrackMgr) {
 	mtm.dispatch(func() {
-		mt := mtm.current
-
-		if mt != nil {
-			if mt.sortedNode != nil {
-				mt = mtm.sortedNext(mt)
-			} else {
-				mt = nextMT(mtm.tracks, mt)
-			}
+		tracks := mtm.tracks
+		if len(mtm.sortedTracks) > 0 {
+			tracks = mtm.sortedTracks
 		}
-
-		if mt == nil {
-			if len(mtm.sortedTracks) > 0 {
-				mt = mtm.sortedTracks[0]
-			} else if len(mtm.tracks) > 0 {
-				mt = mtm.tracks[0]
-			}
-		}
-
+		mt := nextTrackSkippingHLSQuality(tracks, mtm.current)
 		if mt != nil && mt != mtm.current {
 			mtm.pm().SelectChildPropEx(mt.root, nil, mtm.nodeSub)
 			e := &event.EventSelectTrack{ID: mt.url, Manual: true}
@@ -789,6 +776,10 @@ func (mtm *MediaTrackMgr) selectTrackLocked(id string, manual bool) int {
 	man := 0
 	if manual {
 		man = 1
+	}
+
+	if isAudio && strings.HasPrefix(id, "hlsv:") {
+		return 0
 	}
 
 	if isAudio {
@@ -1200,13 +1191,23 @@ func insertBeforeMT(list []*mediaTrack, mt, before *mediaTrack) []*mediaTrack {
 	return append(list, mt)
 }
 
-func nextMT(list []*mediaTrack, mt *mediaTrack) *mediaTrack {
-	for i, x := range list {
-		if x == mt {
-			if i+1 < len(list) {
-				return list[i+1]
-			}
-			return nil
+// nextTrackSkippingHLSQuality keeps the audio cycle away from HLS quality
+// entries in the shared audio track list.
+func nextTrackSkippingHLSQuality(list []*mediaTrack, current *mediaTrack) *mediaTrack {
+	if len(list) == 0 {
+		return nil
+	}
+	index := -1
+	for i, track := range list {
+		if track == current {
+			index = i
+			break
+		}
+	}
+	for step := 1; step <= len(list); step++ {
+		candidate := list[(index+step+len(list))%len(list)]
+		if !strings.HasPrefix(candidate.url, "hlsv:") {
+			return candidate
 		}
 	}
 	return nil

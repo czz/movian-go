@@ -6,7 +6,6 @@
 package hls
 
 import (
-	"fmt"
 	"slices"
 	"strconv"
 	"time"
@@ -240,12 +239,7 @@ func hlsVariantOpen(hv *hlsVariant) {
 
 	if hd == &h.Primary {
 		mp := h.MP
-		var info string
-		if hv.Bitrate != 0 {
-			info = fmt.Sprintf("HLS %d kb/s", hv.Bitrate/1000)
-		} else {
-			info = "HLS"
-		}
+		info := hlsVariantFormat(hv)
 		if m := pm(h); m != nil {
 			m.SetVEx(nil, mp.PropMetadata, "format", info)
 		}
