@@ -5,6 +5,7 @@ package core
 
 import (
 	"slices"
+	"strings"
 
 	"github.com/czz/movian-go/internal/event"
 	"github.com/czz/movian-go/internal/misc"
@@ -314,8 +315,17 @@ func MpEnqueueEventLocked(mp *MediaPipe, e *MediaEvent) {
 	}
 
 	if dedupEvent {
+		isQuality := func(e *MediaEvent) bool {
+			if e.Type != int(event.EVENT_SELECT_AUDIO_TRACK) {
+				return false
+			}
+			est, _ := event.ConcreteOf(e.Data).(*event.EventSelectTrack)
+			return est != nil && strings.HasPrefix(est.ID, "hlsv:")
+		}
 		for i, e2 := range mp.EventQueue {
-			if eventTypeOf(e2) == e.Type {
+			if eventTypeOf(e2) == e.Type &&
+				(e.Type != int(event.EVENT_SELECT_AUDIO_TRACK) ||
+					isQuality(e2) == isQuality(e)) {
 				mp.EventQueue = slices.Delete(mp.EventQueue, i, i+1)
 				break
 			}
