@@ -164,6 +164,28 @@ func hlsDemuxerSelectVariant(hd *hlsDemuxer, now int64,
 	return demuxerSelectVariantSimple(hd, now, bw)
 }
 
+func hlsQualityVariants(variants []*hlsVariant) []*hlsVariant {
+	qualities := make([]*hlsVariant, 0, len(variants))
+	for _, hv := range variants {
+		if !hv.AudioOnly {
+			qualities = append(qualities, hv)
+		}
+	}
+	if len(qualities) < 2 {
+		return nil
+	}
+	slices.SortFunc(qualities, func(a, b *hlsVariant) int {
+		if a.Bitrate != b.Bitrate {
+			return b.Bitrate - a.Bitrate
+		}
+		if a.Height != b.Height {
+			return b.Height - a.Height
+		}
+		return b.Width - a.Width
+	})
+	return qualities
+}
+
 func hlsCheckBWSwitch(hd *hlsDemuxer) {
 	h := hd.HLS
 	mp := h.MP
@@ -185,6 +207,9 @@ func hlsCheckBWSwitch(hd *hlsDemuxer) {
 	}
 
 	hd.BWUpdated = 0
+	if hd == &h.Primary && h.ManualQuality {
+		return
+	}
 	hv := hlsDemuxerSelectVariant(hd, now, hd.BW)
 
 	if hv == nil || hv == hd.Current {
@@ -203,6 +228,73 @@ func hlsCheckBWSwitch(hd *hlsDemuxer) {
 	hd.Req = hv
 
 	hlsFreeMbp(mp, &hd.Mb)
+}
+
+func hlsSelectQuality(h *hls, url string) {
+	variant := h.Primary.Current
+	if url == "hlsv:auto" {
+		h.ManualQuality = false
+		h.CurrentQuality = url
+	} else {
+		variant = nil
+		for _, qt := range h.QualityTracks {
+			if qt.URL == url && qt.Variant != nil {
+				variant = qt.Variant
+				variant.CorruptionsLast = 0
+				h.ManualQuality = true
+				h.CurrentQuality = url
+				break
+			}
+		}
+		if variant == nil {
+			return
+		}
+	}
+
+	current := h.Primary.Current
+	currentOpen := current != nil && current.DemuxerPrivate != nil
+	if currentOpen {
+		if variant != nil && variant != current {
+			h.Primary.Req = variant
+			if h.Primary.Mb.code != codeDIS {
+				hlsFreeMbp(h.MP, &h.Primary.Mb)
+			}
+		} else if h.Primary.Req != current {
+			h.Primary.Req = nil
+		}
+	} else if url != "hlsv:auto" {
+		h.Primary.Req = variant
+	}
+
+	if m := pm(h); m != nil {
+		for _, qt := range h.QualityTracks {
+			if qt.Trackprop != nil {
+				m.SetVEx(nil, qt.Trackprop, "hlsvSelected",
+					misc.BoolToInt(qt.URL == h.CurrentQuality))
+			}
+		}
+	}
+}
+
+func hlsQualityTitle(hv *hlsVariant) string {
+	var size string
+	if hv.Width > 0 && hv.Height > 0 {
+		size = fmt.Sprintf("%dx%d", hv.Width, hv.Height)
+	}
+	if hv.Bitrate > 0 {
+		if size != "" {
+			return fmt.Sprintf("%s, %d kb/s", size, hv.Bitrate/1000)
+		}
+		return fmt.Sprintf("%d kb/s", hv.Bitrate/1000)
+	}
+	return size
+}
+
+func hlsVariantFormat(hv *hlsVariant) string {
+	if title := hlsQualityTitle(hv); title != "" {
+		return "HLS " + title
+	}
+	return "HLS"
 }
 
 func hlsEventCallback(mp *mediacore.MediaPipe, aux any,
@@ -237,6 +329,8 @@ func hlsEventCallback(mp *mediacore.MediaPipe, aux any,
 					panic("streamid == 0")
 				}
 				h.Audio.PendingStream = streamid
+			} else if _, ok2 := mystrbegins(est.ID, "hlsv:"); ok2 {
+				return 0
 			}
 		}
 	} else if meIsAction(e, event.ACTION_SKIP_FORWARD) ||
@@ -471,7 +565,9 @@ func hlsDemuxerGetAudio(h *hls) mbRef {
 			// full resync
 			hlsTrace(h,
 				"Force primary stream to resynchronize due to audio switch")
-			h.Primary.Req = h.Primary.Current
+			if h.Primary.Req == nil {
+				h.Primary.Req = h.Primary.Current
+			}
 		} else {
 			mp := h.MP
 			mp.Audio.DemuxerFlags |= HLSQueueMerge
@@ -671,6 +767,13 @@ func hlsPlay(h *hls, mp *mediacore.MediaPipe,
 					hlsSeek(h, ets.Ts)
 				}
 			}
+			if meIsType(e, event.EVENT_SELECT_AUDIO_TRACK) {
+				if est, ok := event.ConcreteOf(e.Data).(*event.EventSelectTrack); ok && est != nil {
+					if _, ok := mystrbegins(est.ID, "hlsv:"); ok {
+						hlsSelectQuality(h, est.ID)
+					}
+				}
+			}
 			e = nil // C: event_release(e)
 		}
 
@@ -827,6 +930,46 @@ func hlsFreeAudioTracks(h *hls) {
 	h.AudioTracks = nil
 }
 
+func hlsPublishQualities(h *hls) {
+	variants := hlsQualityVariants(h.Primary.Variants)
+	if len(variants) == 0 {
+		return
+	}
+	m := pm(h)
+	if m == nil {
+		return
+	}
+	auto := nls.GetRString("Auto")
+	prop := mediacore.MpAddTrackR(m, h.MP.PropAudioTracks, auto, "hlsv:auto",
+		"", auto, "", "", nil, 0, 0)
+	h.QualityTracks = append(h.QualityTracks,
+		&hlsQualityTrack{Trackprop: prop, URL: "hlsv:auto"})
+	h.CurrentQuality = "hlsv:auto"
+	m.SetVEx(nil, prop, "hlsvSelected", 1)
+	score := 2000 + len(variants)
+	m.SetVEx(nil, prop, "basescore", score+1)
+	for i, hv := range variants {
+		url := fmt.Sprintf("hlsv:%d", i+1)
+		title := hlsQualityTitle(hv)
+		prop := mediacore.MpAddTrackR(m, h.MP.PropAudioTracks, title, url,
+			"", title, "", "", nil, score-i, 0)
+		m.SetVEx(nil, prop, "hlsvSelected", 0)
+
+		h.QualityTracks = append(h.QualityTracks,
+			&hlsQualityTrack{Variant: hv, Trackprop: prop, URL: url})
+	}
+}
+
+func hlsFreeQualityTracks(h *hls) {
+	m := pm(h)
+	for _, qt := range h.QualityTracks {
+		if m != nil && qt.Trackprop != nil {
+			m.RefDec(qt.Trackprop)
+		}
+	}
+	h.QualityTracks = nil
+}
+
 func hlsDemuxerSetup(hd *hlsDemuxer, h *hls, typ string) {
 	hd.HLS = h
 	hd.Type = typ
@@ -919,6 +1062,8 @@ func hlsPlayExtm3u(u *usage.Reporter, mm *metadata.MetadataManager, content []by
 
 	hlsDump(h)
 
+	hlsPublishQualities(h)
+
 	e, perr := hlsPlay(h, mp, va0)
 
 	hlsDemuxerClose(mp, &h.Primary)
@@ -927,6 +1072,7 @@ func hlsPlayExtm3u(u *usage.Reporter, mm *metadata.MetadataManager, content []by
 	mediacore.MediaCodecDeref(h.CodecH264)
 
 	hlsFreeAudioTracks(h)
+	hlsFreeQualityTracks(h)
 	if len(h.DiscontinuitySegments) != 0 {
 		panic("discontinuity segments leaked")
 	}

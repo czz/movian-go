@@ -255,6 +255,11 @@ type hlsAudioTrack struct {
 	MuxID     string         // C: hat_mux_id ("" = NULL)
 	Trackprop *propcore.Prop // C: hat_trackprop
 }
+type hlsQualityTrack struct {
+	Variant   *hlsVariant
+	Trackprop *propcore.Prop
+	URL       string
+}
 
 // hls — C: hls_t.
 type hls struct {
@@ -284,7 +289,10 @@ type hls struct {
 
 	Duration int64 // C: h_duration
 
-	AudioTracks []*hlsAudioTrack // C: h_audio_tracks (LIST)
+	AudioTracks    []*hlsAudioTrack // C: h_audio_tracks (LIST)
+	QualityTracks  []*hlsQualityTrack
+	ManualQuality  bool
+	CurrentQuality string
 
 	LastEnqueuedSeq int // C: h_last_enqueued_seq
 

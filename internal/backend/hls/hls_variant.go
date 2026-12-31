@@ -352,7 +352,15 @@ func hlsBadVariant(hv *hlsVariant, err hlsError) {
 
 	hlsVariantClose(hv)
 	time.Sleep(100 * time.Millisecond)
-	hd.Req = hlsDemuxerSelectVariant(hd, now, 0)
+	if hd == &h.Primary && h.ManualQuality &&
+		hv.CorruptionsLast < 3 {
+		hd.Req = hv
+	} else {
+		if hd == &h.Primary && h.ManualQuality {
+			hlsSelectQuality(h, "hlsv:auto")
+		}
+		hd.Req = hlsDemuxerSelectVariant(hd, now, 0)
+	}
 	hd.LastSwitch = now
 }
 
