@@ -238,7 +238,8 @@ type androidVideo struct {
 	videoRenderer      unsafe.Pointer // C: av_VideoRenderer (jobject)
 	videoRendererClass unsafe.Pointer // C: av_VideoRendererClass (jclass)
 
-	pts int64 // C: av_pts
+	pts          int64 // C: av_pts
+	noAudioPacer glwVideoPacer
 
 	displayRect glwRect // C: av_display_rect
 }
@@ -349,6 +350,7 @@ func androidYuvpDeliver(fi *mediacore.FrameInfo, gv *GlwVideo,
 
 	var aclock, pts int64
 	var aEpoch int64
+	noAudioPacing := false
 
 	for { // C: recheck:
 		if gv.w.glwFlags&glwDestroying != 0 {
@@ -367,16 +369,32 @@ func androidYuvpDeliver(fi *mediacore.FrameInfo, gv *GlwVideo,
 		if pts == mediacore.PTSUnset || d < -5000000 || d > 5000000 {
 			pts = gv.gvNextpts
 		}
-		if pts != mediacore.PTSUnset && (pts-delta) >= aclock &&
-			aEpoch == int64(fi.Epoch) {
-			waittime := (pts - delta) - aclock
-			if waittime > 100000 {
-				waittime = 100000
+		if aEpoch == int64(fi.Epoch) {
+			av.noAudioPacer = glwVideoPacer{}
+			if pts != mediacore.PTSUnset && (pts-delta) >= aclock {
+				waittime := (pts - delta) - aclock
+				if waittime > 100000 {
+					waittime = 100000
+				}
+				gv.gvSurfaceMutex.Unlock()
+				time.Sleep(time.Duration(waittime) * time.Microsecond)
+				gv.gvSurfaceMutex.Lock()
+				continue
 			}
-			gv.gvSurfaceMutex.Unlock()
-			time.Sleep(time.Duration(waittime) * time.Microsecond)
-			gv.gvSurfaceMutex.Lock()
-			continue
+		} else {
+			deadline, _, wait := glwVideoNoAudioDeadline(
+				av.noAudioPacer, fi.PTS, fi.Duration, fi.Epoch, now)
+			if wait {
+				waittime := deadline - now
+				if waittime > 100000 {
+					waittime = 100000
+				}
+				gv.gvSurfaceMutex.Unlock()
+				time.Sleep(time.Duration(waittime) * time.Microsecond)
+				gv.gvSurfaceMutex.Lock()
+				continue
+			}
+			noAudioPacing = true
 		}
 		break
 	}
@@ -409,6 +427,11 @@ func androidYuvpDeliver(fi *mediacore.FrameInfo, gv *GlwVideo,
 	gv.gvSurfaceMutex.Unlock()
 	C.ml_jd_post_frame(&a, y, u, v, ys, us, vs)
 	gv.gvSurfaceMutex.Lock()
+	if noAudioPacing {
+		_, anchorAt, _ := glwVideoNoAudioDeadline(
+			av.noAudioPacer, fi.PTS, fi.Duration, fi.Epoch, arch.GetAvtime())
+		av.noAudioPacer.markReleased(fi.PTS, fi.Epoch, anchorAt)
+	}
 	return 0
 }
 
@@ -480,16 +503,33 @@ func surfaceDeliver(fi *mediacore.FrameInfo, gv *GlwVideo,
 			gv.gvNextpts != mediacore.PTSUnset {
 			pts = gv.gvNextpts
 		}
-		if pts != mediacore.PTSUnset && (pts-delta) >= aclock &&
-			aEpoch == int64(fi.Epoch) {
-			waittime := (pts - delta) - aclock
-			if waittime > 100000 {
-				waittime = 100000
+		if aEpoch == int64(fi.Epoch) {
+			av.noAudioPacer = glwVideoPacer{}
+			if pts != mediacore.PTSUnset && (pts-delta) >= aclock {
+				waittime := (pts - delta) - aclock
+				if waittime > 100000 {
+					waittime = 100000
+				}
+				gv.gvSurfaceMutex.Unlock()
+				time.Sleep(time.Duration(waittime) * time.Microsecond)
+				gv.gvSurfaceMutex.Lock()
+				continue
 			}
-			gv.gvSurfaceMutex.Unlock()
-			time.Sleep(time.Duration(waittime) * time.Microsecond)
-			gv.gvSurfaceMutex.Lock()
-			continue
+		} else {
+			// C's Android SURF/YUVP paths lack this no-audio fallback; Go intentionally paces them.
+			deadline, anchorAt, wait := glwVideoNoAudioDeadline(
+				av.noAudioPacer, fi.PTS, fi.Duration, fi.Epoch, now)
+			if wait {
+				waittime := deadline - now
+				if waittime > 100000 {
+					waittime = 100000
+				}
+				gv.gvSurfaceMutex.Unlock()
+				time.Sleep(time.Duration(waittime) * time.Microsecond)
+				gv.gvSurfaceMutex.Lock()
+				continue
+			}
+			av.noAudioPacer.markReleased(fi.PTS, fi.Epoch, anchorAt)
 		}
 
 		if pts != mediacore.PTSUnset && fi.Duration > 0 {
