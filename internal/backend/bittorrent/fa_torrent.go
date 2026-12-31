@@ -190,6 +190,9 @@ func (tfh *TorrentFh) Read(buf []byte) (int, error) {
 		tf.offset+tfh.fpos, size, tfh)
 
 	tfh.btg.mu.Unlock()
+	if r < 0 {
+		return 0, context.Canceled
+	}
 	tfh.fpos += uint64(r)
 	return r, nil
 }
