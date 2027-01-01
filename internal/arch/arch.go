@@ -564,10 +564,25 @@ const (
 	ThreadPrioBgtask       = 19
 )
 
-// threadAttachHook/threadDetachHook — C: the
-// AttachCurrentThread/DetachCurrentThread pair in thread_trampoline
-// (android_threads.c). Nil on desktop; set by android_jni.go's init.
-var threadAttachHook, threadDetachHook func()
+// threadAttachHook — C: the AttachCurrentThread/DetachCurrentThread pair in
+// thread_trampoline (android_threads.c); it returns the undo. Nil on desktop;
+// set by android_jni.go's init.
+var threadAttachHook func() (detach func())
+
+// attachThread locks the goroutine to its OS thread and attaches that thread.
+// The undo detaches only a thread attached here: unlike a C pthread, a Go OS
+// thread may already be attached by FFmpeg, which keeps the JNIEnv in
+// thread-local storage and crashes on it after someone else's detach.
+func attachThread(attach func() (attached bool), detach func()) (undo func()) {
+	runtime.LockOSThread()
+	attached := attach()
+	return func() {
+		if attached {
+			detach()
+		}
+		runtime.UnlockOSThread()
+	}
+}
 
 // archTS — C: trace() global reached by thread_trampoline /
 // hts_thread_create_* (threads.c). Injected by the composition root.
@@ -586,8 +601,8 @@ func SetGconf(g *gconf.T) { archTS.gconf = g }
 func ThreadCreateDetached(name string, fn func(aux any) any, aux any, prio int) {
 	go func() {
 		if threadAttachHook != nil {
-			threadAttachHook()
-			defer threadDetachHook()
+			detach := threadAttachHook()
+			defer detach()
 		}
 		fn(aux)
 		// C: thread_trampoline — if(gconf.enable_thread_debug)
@@ -620,8 +635,8 @@ func ThreadCreateJoinable(name string, fn func(aux any) any, aux any, prio int) 
 	th := &Thread{result: make(chan any, 1)}
 	go func() {
 		if threadAttachHook != nil {
-			threadAttachHook()
-			defer threadDetachHook()
+			detach := threadAttachHook()
+			defer detach()
 		}
 		r := fn(aux)
 		// C: thread_trampoline — if(gconf.enable_thread_debug)
