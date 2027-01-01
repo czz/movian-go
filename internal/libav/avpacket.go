@@ -133,29 +133,6 @@ func (p *AVPacket) CPtr() unsafe.Pointer {
 	return p.cPtr
 }
 
-// AvPacketSetData copies data into C memory and sets it on the packet.
-// C: pkt.data = data; pkt.size = size (stack AVPacket in
-// hls_ts.c probe_duration). The packet owns the copy; released by
-// AvPacketFree/AvPacketUnrefPtr.
-func AvPacketSetData(pkt *AVPacket, data []byte) {
-	if pkt == nil || pkt.cPtr == nil {
-		return
-	}
-	cp := (*C.AVPacket)(pkt.cPtr)
-	cp.data = nil
-	cp.size = 0
-	if len(data) == 0 {
-		pkt.Data = nil
-		return
-	}
-	cbuf := C.malloc(C.size_t(len(data) + 64)) // FF_INPUT_BUFFER_PADDING_SIZE
-	C.memset(cbuf, 0, C.size_t(len(data)+64))
-	C.memcpy(cbuf, unsafe.Pointer(&data[0]), C.size_t(len(data)))
-	cp.data = (*C.uint8_t)(cbuf)
-	cp.size = C.int(len(data))
-	pkt.Data = data
-}
-
 // AvPacketAllocPtr allocates a raw C AVPacket.
 // C: av_packet_alloc.
 func AvPacketAllocPtr() unsafe.Pointer {

@@ -84,9 +84,8 @@ type tsES struct {
 	BufSize    int    // C: te_buf_size
 	PacketSize int    // C: te_packet_size
 
-	DataType   int // C: te_data_type
-	ProbeFrame int // C: te_probe_frame
-	Stream     int // C: te_stream
+	DataType int // C: te_data_type
+	Stream   int // C: te_stream
 
 	LoggedTS       bool // C: te_logged_ts
 	LoggedKeyframe bool // C: te_logged_keyframe
@@ -99,9 +98,10 @@ type tsES struct {
 	Codec *mediacore.MediaCodec // C: te_codec
 
 	// Used to derive timestamps for files without timestamps
-	SamplesPerFrame int   // C: te_samples_per_frame
-	SampleRate      int   // C: te_sample_rate
-	Samples         int64 // C: te_samples
+	SampleRate int   // C: te_sample_rate
+	Samples    int64 // C: te_samples
+	RawADTS    bool
+	ADTSFormat int
 
 	CurrentSeq int // C: te_current_seq
 
@@ -482,56 +482,6 @@ func rescale(ts int64) int64 {
 }
 
 // ---------------------------------------------------------------------------
-// probe_duration (hls_ts.c:553-594) — decode one audio frame to learn
-// samples_per_frame / sample_rate for timestamp-less raw streams.
-// ---------------------------------------------------------------------------
-
-func probeDuration(te *tsES, data []byte) {
-	mc := te.Codec
-
-	codec := libav.AvcodecFindDecoder(int(mc.CodecID))
-	if codec == nil {
-		te.ProbeFrame = 0
-		return
-	}
-	ctx := libav.AvcodecAllocContext3(codec)
-	if ctx == nil {
-		te.ProbeFrame = 0
-		return
-	}
-	if err := libav.AvcodecOpen2(ctx, codec, nil); err != nil {
-		libav.AvcodecFreeContext(ctx)
-		te.ProbeFrame = 0
-		return
-	}
-
-	frame := libav.AvFrameAlloc()
-	pkt := libav.AvPacketAlloc()
-	libav.AvPacketSetData(pkt, data)
-
-	// C: avcodec_decode_audio4 — removed in FFmpeg 7; equivalent
-	// send_packet + receive_frame sequence.
-	gotFrame := false
-	if libav.AvcodecSendPacket(ctx, pkt) == nil {
-		if libav.AvcodecReceiveFrame(ctx, frame) == nil {
-			gotFrame = true
-		}
-	}
-
-	if gotFrame {
-		te.ProbeFrame = 0
-		te.SamplesPerFrame = libav.AvFrameNbSamples(frame.CPtr())
-		te.SampleRate = libav.AvFrameSampleRate(frame.CPtr())
-		te.Samples = 0
-	}
-
-	libav.AvPacketFree(pkt)
-	libav.AvcodecClose(ctx)
-	libav.AvcodecFreeContext(ctx)
-	libav.AvFrameFree(frame)
-}
-
-// ---------------------------------------------------------------------------
 // enqueue_packet (hls_ts.c:600-716)
 // ---------------------------------------------------------------------------
 
@@ -545,7 +495,7 @@ func enqueuePacket(td *tsDemuxer, data []byte, dts, pts int64,
 	}
 	enqueuePacketCommon(td, nil, data, rescale(dts), rescale(pts),
 		keyframe, hs, seq, te.Codec, te.DataType, te.Stream,
-		te.SampleRate == 0, logDTS, logPTS, &te.LoggedKeyframe, hd)
+		!te.RawADTS, logDTS, logPTS, &te.LoggedKeyframe, hd)
 }
 
 // enqueuePacketCommon — Go extension: shared emit core of
@@ -677,7 +627,10 @@ func parseData(td *tsDemuxer, hv *hlsVariant, te *tsES,
 			seq := int(mc.ParserCtx.Pos())
 			keyframe := mc.ParserCtx.KeyFrame()
 
-			if seq == -1 {
+			if te.RawADTS {
+				seq = te.CurrentSeq
+				te.LastSeq = seq
+			} else if seq == -1 {
 				seq = te.LastSeq
 			} else {
 				te.LastSeq = seq
@@ -688,17 +641,10 @@ func parseData(td *tsDemuxer, hv *hlsVariant, te *tsES,
 				hs = hvFindSegmentBySeq(hv, seq)
 			}
 
-			if te.ProbeFrame != 0 {
-				// Need to find actual duration by decoding a frame
-				probeDuration(te, out)
-			}
-
-			if te.SampleRate != 0 {
-				te.Samples += int64(te.SamplesPerFrame)
-				tb := libav.AVRational{Num: 1, Den: te.SampleRate}
-				ts := libav.AvRescaleQ(te.Samples, tb, mpegTC)
-				dts = te.BTS + ts
-				pts = dts
+			// C decodes a frame here (probe_duration) to time raw audio;
+			// ADTS headers already carry the rate and sample count.
+			if te.RawADTS {
+				pts, dts = te.adtsTimestamps(out, pts, dts)
 			}
 
 			enqueuePacket(td, out, dts, pts, keyframe, hs, seq, te,
@@ -836,6 +782,9 @@ func hlsTsDemuxerClose(hv *hlsVariant) {
 	if td == nil {
 		panic("td == NULL")
 	}
+	// The H.264 parser is shared by all variants: a frame it holds would
+	// set the time base of the next variant's segment.
+	hlsTsDemuxerFlush(hv)
 	td.destroy()
 	hv.DemuxerPrivate = nil
 	hv.DemuxerClose = nil
@@ -857,6 +806,8 @@ func hlsTsDemuxerFlush(hv *hlsVariant) {
 		te.PTS = mediacore.PTSUnset
 		te.DTS = mediacore.PTSUnset
 		te.LastSeq = 0
+		te.BTS = mediacore.PTSUnset
+		te.SampleRate, te.Samples = 0, 0
 	}
 	tdFlushPackets(td)
 }
@@ -875,7 +826,7 @@ func unmuxedInput(td *tsDemuxer, buf []byte, hs *hlsSegment) {
 }
 
 func probeNonMuxed(td *tsDemuxer, data []byte, hs *hlsSegment) int {
-	var ptsoffset int64
+	ptsoffset := mediacore.PTSUnset
 	o := 0
 	hv := hs.Variant
 
@@ -903,6 +854,11 @@ func probeNonMuxed(td *tsDemuxer, data []byte, hs *hlsSegment) int {
 		if h1&0xfff60000 == 0xfff00000 {
 			// AAC
 			te := td.findES(0, 1)
+			if te.Codec != nil && te.RawADTS && te.CurrentSeq != hs.Seq {
+				// A cut last frame must not eat the next segment's start.
+				te.Codec.ParserCtx.Close()
+				te.Codec.ParserCtx = libav.NewAvParser(int(te.Codec.CodecID))
+			}
 			if te.Codec != nil &&
 				te.Codec.CodecID != mediacore.CodecID(libav.AVCodecIDAAC) {
 				mediacore.MediaCodecDeref(te.Codec)
@@ -918,10 +874,11 @@ func probeNonMuxed(td *tsDemuxer, data []byte, hs *hlsSegment) int {
 				te.Stream = hv.AudioStream
 			}
 			te.DataType = int(mediacore.MBAudio)
+			te.RawADTS = true
 			te.BTS = ptsoffset
 			te.DTS = ptsoffset
 			te.PTS = ptsoffset
-			te.ProbeFrame = 1
+			te.Samples, te.SampleRate = 0, 0
 			unmuxedInput(td, data[o:], hs)
 			return 0
 		}
