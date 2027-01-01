@@ -178,8 +178,10 @@ func notifyValueProp(sub *Subscription, prop *Prop, direct bool) {
 			sub.dispatchMode == DispatchModeGroup && sub.hpsDispatch != nil) {
 		// Queued path: increment ref, enqueue, decrement after callback
 		// C: n->hpn_prop = prop_ref_inc(p)
+		if !subRefInc(sub) {
+			return // unsubscribed meanwhile
+		}
 		atomic.AddInt32(&prop.refCount, 1)
-		subRefInc(sub)
 		courierEnqueue(sub, &Notification{
 			event: EventValueProp,
 			prop:  prop,
