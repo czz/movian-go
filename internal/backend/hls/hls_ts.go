@@ -167,6 +167,7 @@ func tableReassemble(tt *tsTable, data []byte, pusi int,
 	cb func(opaque any, data []byte),
 	opaque any) int {
 	if pusi != 0 {
+		tt.Data = tt.Data[:0]
 		tt.Offset = 0
 		tt.Lock = 1
 	}
@@ -308,7 +309,7 @@ func handlePMT(opaque any, ptr []byte) {
 	ptr = ptr[9:]
 	length -= 9
 
-	for dllen > 1 {
+	for dllen > 1 && length >= 2 {
 		dlen := int(ptr[1])
 		length -= 2
 		ptr = ptr[2:]
@@ -332,7 +333,7 @@ func handlePMT(opaque any, ptr []byte) {
 		var langbuf [4]byte
 		lang := ""
 
-		for dllen > 1 {
+		for dllen > 1 && length >= 2 {
 			dtag := ptr[0]
 			dlen := int(ptr[1])
 			length -= 2
