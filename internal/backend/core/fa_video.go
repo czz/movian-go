@@ -321,10 +321,12 @@ func (bs *BackendSystem) videoPlayerLoop(fctx *medialibav.AVFormatCtx,
 	mp.Audio.SeekTarget = mediacore.PTSUnset
 
 	var start int64
+	var aborted bool
 	if mp.Flags&mediacore.MPCanSeek != 0 {
 		// C: playinfo_get_restartpos(...) * 1000
-		start = bs.metadata.PlayInfoGetRestartPos(canonicalURL, title,
-			resumeMode) * 1000
+		start, aborted = bs.metadata.PlayInfoGetRestartPos(canonicalURL, title,
+			resumeMode, mp.WatchPlayEnd)
+		start *= 1000
 		if start != 0 {
 			bs.traceSystem.Trace(trace.TRACE_DEBUG, "VIDEO",
 				"Attempting to resume from %.2f seconds",
@@ -350,6 +352,10 @@ func (bs *BackendSystem) videoPlayerLoop(fctx *medialibav.AVFormatCtx,
 	// C: video_playback_info_invoke(VPI_START, vpi, mp->mp_prop_root, origin)
 	if bs.playbackInfoFn != nil {
 		bs.playbackInfoFn(videopkg.VPIStart, vpi, mp.PropRoot, origin)
+	}
+	if aborted {
+		// Stopped at the resume dialog: play nothing, keep the saved position.
+		return nil
 	}
 
 	offset := fctx.GetStartTime()

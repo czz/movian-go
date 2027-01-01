@@ -1261,13 +1261,14 @@ func videoPlayerIdle(mp *mediacore.MediaPipe, bs *BackendSystem,
 			}
 			mediacore.MpBumpEpoch(mp)
 			pm.SetIntEx(pm.CreateMulti(mp.PropRoot, "loading"), nil, 0)
-			if e == nil {
-				errprop.SetString(errStr)
-			} else {
+			if e != nil {
 				if mp.PropMetadata != nil {
 					pm.SetVoidEx(mp.PropMetadata.ResolvePath(
 						[]string{"title"}, false), nil)
 				}
+			} else if perr != nil {
+				// no error: closed at the resume dialog, errStr is an old one
+				errprop.SetString(errStr)
 			}
 		}
 

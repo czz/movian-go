@@ -420,12 +420,54 @@ func MpEnqueueEventLocked(mp *MediaPipe, e *MediaEvent) {
 			}
 		}
 
+		if mp.playEnd != nil && endsPlay(e) {
+			close(mp.playEnd)
+			mp.playEnd = nil
+		}
+
 		// C: atomic_inc(&e->e_refcount); mp_event_dispatch(mp, e)
 		MpEventDispatch(mp, e)
 	}
 }
 
 // MpEnqueueEvent is the canonical locking wrapper — see lifecycle.go.
+
+// endsPlay reports an event on which the file and HLS loops give up the item
+// and the player loop behind them acts. Stop and eject are not among them: they
+// set playstatus "stop", the video page closes on it, and its widget sends exit.
+func endsPlay(e *MediaEvent) bool {
+	return e.Type == int(event.EVENT_EXIT) ||
+		e.Type == int(event.EVENT_PLAY_URL) ||
+		eventIsAction(e, event.ACTION_SKIP_FORWARD) ||
+		eventIsAction(e, event.ACTION_SKIP_BACKWARD)
+}
+
+// WatchPlayEnd returns a channel that closes when an event ending the current
+// play is queued, at once if one already waits. The event stays queued, for the
+// player loop. ended stops the watch and reports whether the play has ended, in
+// one step. One watcher per pipe: its player thread, while it blocks on
+// something other than the queue (no C counterpart).
+func (mp *MediaPipe) WatchPlayEnd() (end <-chan struct{}, ended func() bool) {
+	mp.Mutex.Lock()
+	defer mp.Mutex.Unlock()
+	ch := make(chan struct{})
+	if slices.ContainsFunc(mp.EventQueue, endsPlay) {
+		close(ch)
+	} else {
+		mp.playEnd = ch
+	}
+	return ch, func() bool {
+		mp.Mutex.Lock()
+		defer mp.Mutex.Unlock()
+		mp.playEnd = nil
+		select {
+		case <-ch:
+			return true
+		default:
+			return false
+		}
+	}
+}
 
 // MediaHooks.EventDispatch — Go seam for C's global event_dispatch()
 // (mp_enqueue_event_locked's ACTION_VOLUME_UP/DOWN master-volume path).
