@@ -205,7 +205,7 @@ const (
 	// PCM ring depth. C: PCM_RING_SIZE = 8 (android_audio.c:29) — that
 	// gave ~150ms @48kHz of producer runway, which still starves on
 	// slow TV-box CPUs during demux/decode jitter. 16 ≈ 320ms, ~64KB.
-	pcmRingSize = 16
+	pcmRingSize = slesMarkSlots
 	pcmRingMask = pcmRingSize - 1
 
 	// Hardware buffer-queue depth. C upstream used 2 — fine when PCM
@@ -230,14 +230,10 @@ const (
 type decoderT struct {
 	ad *AudioDecoder
 
-	engine C.SLObjectItf
-	mixer  C.SLObjectItf
-	player C.SLObjectItf
+	slesObjects[C.SLObjectItf, C.SLEngineItf, C.SLPlayItf, C.SLVolumeItf,
+		C.SLAndroidSimpleBufferQueueItf]
 
-	eif C.SLEngineItf
-	pif C.SLPlayItf
-	vif C.SLVolumeItf
-	bif C.SLAndroidSimpleBufferQueueItf
+	retryAt int64 // Go-only: next attempt to make a player after a failure
 
 	framesize int
 
@@ -254,19 +250,13 @@ type decoderT struct {
 
 	sleeptime int
 
-	samplesSent int64
-	underruns   int  // Go-only: diagnostic counter for the silence path
-	cbPrioSet   bool // Go-only: callback thread already niced
+	underruns int  // Go-only: diagnostic counter for the silence path
+	cbPrioSet bool // Go-only: callback thread already niced
 
-	timestamp [pcmRingSize]int64
-	epoch     [pcmRingSize]int
+	marks   slesMarks
+	discard slesPacer // sound used up while there is no player
 
-	markEpoch   int
-	markTs      int64
-	markSamples int64
-
-	paused  bool
-	priming bool // Go-only: player held PAUSED until the ring refills
+	audioPause
 
 	handle cgo.Handle
 }
@@ -312,7 +302,18 @@ func androidAudioStart(ad *AudioDecoder) error {
 
 	d := decFromAd(ad)
 	d.gain = 1.0
-	d.lastSetVol = 0
+	return androidOpenEngine(d)
+}
+
+// androidOpenEngine creates the engine and the output mix, or leaves
+// neither behind.
+func androidOpenEngine(d *decoderT) (err error) {
+	ad := d.ad
+	defer func() {
+		if err != nil {
+			d.close(slesDestroy)
+		}
+	}()
 
 	if C.ml_sles_create_engine(&d.engine) != 0 {
 		ad.ts.Error("SLES", "Unable to create engine")
@@ -337,18 +338,16 @@ func androidAudioStart(ad *AudioDecoder) error {
 	return nil
 }
 
+func slesDestroy(o C.SLObjectItf) { C.ml_sles_destroy(o) }
+
 // androidStopPlayer — C: android_stop_player (android_audio.c:131-145).
+// C also clears d_eif here and then creates the next player from it.
 func androidStopPlayer(d *decoderT) {
 	atomic.StoreInt32(&d.availBuffers, 0)
+	// Destroy first: it waits out the callback that reads pcmbuf.
+	d.dropPlayer(slesDestroy)
 	d.pcmbuf = nil
-	if d.player != nil {
-		C.ml_sles_destroy(d.player)
-		d.player = nil
-		d.eif = nil
-		d.pif = nil
-		d.vif = nil
-		d.bif = nil
-	}
+	d.lastSetVol = -1 // the next player has not been given the volume
 }
 
 // androidAudioFini — C: android_audio_fini (android_audio.c:150-158).
@@ -356,12 +355,7 @@ func androidAudioFini(ad *AudioDecoder) {
 	defer runtime.UnlockOSThread() // pairs with LockOSThread in Start
 	d := decFromAd(ad)
 	androidStopPlayer(d)
-	if d.mixer != nil {
-		C.ml_sles_destroy(d.mixer)
-	}
-	if d.engine != nil {
-		C.ml_sles_destroy(d.engine)
-	}
+	d.close(slesDestroy)
 	if d.handle != 0 {
 		d.handle.Delete()
 	}
@@ -404,14 +398,7 @@ func goSLESBufferCallback(handle C.uintptr_t) {
 	}
 
 	offset := int(nr) * d.pcmbufSize
-	pts := d.timestamp[nr]
-	epo := d.epoch[nr]
-	d.timestamp[nr] = mediacore.PTSUnset
-	if pts != mediacore.PTSUnset {
-		d.markTs = pts
-		d.markEpoch = epo
-		d.markSamples = d.samplesSent
-	}
+	d.marks.selectSlot(int(nr), d.samplesSent)
 
 	C.ml_sles_enqueue(d.bif,
 		unsafe.Pointer(&d.pcmbuf[offset]), C.SLuint32(d.pcmbufSize))
@@ -429,60 +416,17 @@ func goSLESPlayerCallback(handle C.uintptr_t, event C.SLuint32) {
 	var ms C.SLmillisecond
 	C.ml_sles_get_position(d.pif, &ms)
 
-	currentSample := int64(ms) * int64(d.ad.OutSampleRate) / 1000
-	audioDelaySamples := d.samplesSent - currentSample +
-		int64(d.ad.TileSize)*pcmRingSize
-
-	d.ad.Delay = int(audioDelaySamples * 1000000 / int64(d.ad.OutSampleRate))
-	if d.markTs != mediacore.PTSUnset {
-		mp, _ := d.ad.MediaPipe.(*mediacore.MediaPipe)
-		if mp != nil {
-			mp.ClockMutex.Lock()
-			mp.AudioClockAvtime = arch.GetAvtime()
-			mp.AudioClock = d.markTs - int64(d.ad.Delay)
-			newDelta := mp.AudioClockAvtime - mp.AudioClock
-			diff := newDelta - mp.RealtimeDelta
-			if int64(d.markEpoch) != mp.AudioClockEpoch {
-				// new clock domain (start/seek/flush) — snap
-				mp.AudioClockEpoch = int64(d.markEpoch)
-				mp.RealtimeDelta = newDelta
-			} else {
-				// The SLES position is reported in whole
-				// milliseconds and the pipeline delay resolves
-				// to ±1-2 pcm tiles (~20-40ms), so every 100ms
-				// update jitters RealtimeDelta by more than half
-				// a 50Hz vsync. Real audio-vs-wall drift is
-				// ppm-scale; slew-limit each correction to 2ms
-				// so releaseOutputBufferTimed targets stay put.
-				//
-				// But a same-epoch jump far beyond jitter is a
-				// real discontinuity (starvation stall, paused
-				// live stream resuming): snap or the clock would
-				// take minutes to reslew while every video frame
-				// is dropped as late.
-				const maxSlew = 2000
-				const snapThreshold = 200000
-				if diff > snapThreshold || diff < -snapThreshold {
-					mp.RealtimeDelta = newDelta
-				} else {
-					if diff > maxSlew {
-						diff = maxSlew
-					} else if diff < -maxSlew {
-						diff = -maxSlew
-					}
-					mp.RealtimeDelta += diff
-				}
-			}
-			mp.ClockMutex.Unlock()
-		}
-		d.markTs = mediacore.PTSUnset
-	}
+	d.ad.Delay = int(slesDelay(d.samplesSent, int64(ms), d.ad.OutSampleRate,
+		d.ad.TileSize))
+	mp, _ := d.ad.MediaPipe.(*mediacore.MediaPipe)
+	d.marks.apply(mp, int64(d.ad.Delay), arch.GetAvtime())
 }
 
 // androidAudioReconfig — C: android_audio_reconfig
 // (android_audio.c:224-346).
-func androidAudioReconfig(ad *AudioDecoder) error {
+func androidAudioReconfig(ad *AudioDecoder) (err error) {
 	d := decFromAd(ad)
+	d.stall(arch.GetAvtime())
 
 	androidStopPlayer(d)
 
@@ -508,6 +452,19 @@ func androidAudioReconfig(ad *AudioDecoder) error {
 
 	d.pcmbufSize = d.framesize * ad.TileSize
 	d.pcmbuf = make([]byte, pcmRingSize*d.pcmbufSize)
+
+	// A failed step leaves no half-made player; Deliver tries again.
+	defer func() {
+		if err != nil {
+			androidStopPlayer(d)
+		}
+	}()
+	var noEngine C.SLEngineItf
+	if d.eif == noEngine {
+		if err = androidOpenEngine(d); err != nil {
+			return err
+		}
+	}
 
 	if C.ml_sles_create_audio_player(d.eif, &d.player, d.mixer,
 		C.SLuint32(numSlesBuffers),
@@ -548,9 +505,7 @@ func androidAudioReconfig(ad *AudioDecoder) error {
 		return errAudioStart
 	}
 
-	for i := 0; i < pcmRingSize; i++ {
-		d.timestamp[i] = mediacore.PTSUnset
-	}
+	d.marks.clear()
 
 	// Go-only: always start PAUSED and let androidAudioDeliver unpause
 	// once the ring holds primeTiles of real PCM — starting PLAYING on
@@ -577,6 +532,38 @@ func androidAudioReconfig(ad *AudioDecoder) error {
 func androidAudioDeliver(ad *AudioDecoder, samples int, pts int64, epoch int) int {
 	d := decFromAd(ad)
 
+	var noPlayer C.SLObjectItf
+	if d.player == noPlayer {
+		mp, _ := ad.MediaPipe.(*mediacore.MediaPipe)
+		if now := arch.GetAvtime(); now >= d.retryAt {
+			d.retryAt = now + 1000000
+			// Opening a device can block: not with the pipe locked.
+			// The first reconfigure runs unlocked too.
+			if mp != nil {
+				mp.Mutex.Unlock()
+			}
+			androidAudioReconfig(ad)
+			if mp != nil {
+				mp.Mutex.Lock()
+			}
+		}
+		if d.player == noPlayer {
+			// No output: use up the sound at its own pace, so that
+			// the picture goes on until a retry succeeds.
+			now := arch.GetAvtime()
+			due, sleep := d.discard.take(now,
+				int64(ad.TileSize)*1000000/int64(ad.OutSampleRate))
+			if due {
+				ad.AVR.Read(nil, ad.TileSize)
+				if mp != nil && pts != mediacore.PTSUnset {
+					slesDiscardClock(mp, pts, int64(ad.Delay), epoch, now)
+					ad.PTS = mediacore.PTSUnset // this sound is gone
+				}
+			}
+			return sleep
+		}
+	}
+
 	gain := d.gain * d.masterVolume()
 	if d.masterMute() {
 		gain = 0
@@ -601,8 +588,7 @@ func androidAudioDeliver(ad *AudioDecoder, samples int, pts int64, epoch int) in
 		ad.AVR.Read(d.pcmbuf[offset:offset+d.pcmbufSize], ad.TileSize)
 
 		if pts != mediacore.PTSUnset {
-			d.timestamp[d.writePtr] = pts
-			d.epoch[d.writePtr] = epoch
+			d.marks.put(int(d.writePtr), pts, epoch)
 
 			// Go-only: publish the clock epoch as soon as the first
 			// tile of a new epoch enters the ring while the player is
@@ -640,6 +626,8 @@ func androidAudioDeliver(ad *AudioDecoder, samples int, pts int64, epoch int) in
 			d.priming = false
 			ad.ts.Trace(trace.TRACE_DEBUG, "SLES",
 				"primed: unpausing player")
+			mp, _ := ad.MediaPipe.(*mediacore.MediaPipe)
+			d.resume(mp, arch.GetAvtime())
 			C.ml_sles_set_play_state(d.pif, C.SL_PLAYSTATE_PLAYING)
 		}
 	}
@@ -655,17 +643,17 @@ func androidSetVolume(ad *AudioDecoder, scale float32) {
 // androidAudioPause — C: android_audio_pause (android_audio.c:442-449).
 func androidAudioPause(ad *AudioDecoder) {
 	d := decFromAd(ad)
+	d.pause(arch.GetAvtime())
 	if d.pif != nil {
 		C.ml_sles_set_play_state(d.pif, C.SL_PLAYSTATE_PAUSED)
 	}
-	d.paused = true
 }
 
 // androidAudioPlay — C: android_audio_play (android_audio.c:455-462).
 func androidAudioPlay(ad *AudioDecoder) {
 	d := decFromAd(ad)
-	d.paused = false
-	if d.priming {
+	mp, _ := ad.MediaPipe.(*mediacore.MediaPipe)
+	if !d.play(mp, arch.GetAvtime()) {
 		// Refill gate armed (reconfig/flush): hold the pause and let
 		// androidAudioDeliver unpause once the ring holds real PCM —
 		// the pipeline sends MBCtrlPlay at playback start via the
@@ -685,6 +673,7 @@ func androidAudioPlay(ad *AudioDecoder) {
 // the player so the refill doesn't play as a silence-tile crackle.
 func androidAudioFlush(ad *AudioDecoder) {
 	d := decFromAd(ad)
+	d.stall(arch.GetAvtime())
 	if d.bif != nil {
 		if !d.paused {
 			d.priming = true
@@ -693,6 +682,7 @@ func androidAudioFlush(ad *AudioDecoder) {
 			C.ml_sles_set_play_state(d.pif, C.SL_PLAYSTATE_PAUSED)
 		}
 		C.ml_sles_clear(d.bif)
+		d.marks.clear()
 		for i := range d.pcmbuf[:d.pcmbufSize] {
 			d.pcmbuf[i] = 0
 		}
@@ -700,6 +690,8 @@ func androidAudioFlush(ad *AudioDecoder) {
 		// restarts the buffer-queue callback chain (same as reconfig).
 		C.ml_sles_enqueue(d.bif, unsafe.Pointer(&d.pcmbuf[0]),
 			C.SLuint32(d.pcmbufSize))
+	} else {
+		d.marks.clear()
 	}
 	d.readPtr = 0
 	d.writePtr = 1
