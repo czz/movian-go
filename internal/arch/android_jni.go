@@ -585,19 +585,15 @@ func JniDetach() {
 	}
 }
 
-// threadTrampolineAttach/threadTrampolineDetach — C: the
-// AttachCurrentThread/DetachCurrentThread pair bracketing
-// thread_trampoline (android_threads.c:136-148). Go goroutines are
-// not OS threads; attaching locks the goroutine to its OS thread for
-// the thread body's whole lifetime — the semantic equivalent.
-func threadTrampolineAttach() {
-	runtime.LockOSThread()
-	C.ml_jni_attach(JVM)
-}
-
-func threadTrampolineDetach() {
-	C.ml_jni_detach(JVM)
-	runtime.UnlockOSThread()
+// threadTrampolineAttach — C: the AttachCurrentThread/DetachCurrentThread
+// pair bracketing thread_trampoline (android_threads.c:136-148). Go
+// goroutines are not OS threads; attaching locks the goroutine to its OS
+// thread for the thread body's whole lifetime — the semantic equivalent.
+func threadTrampolineAttach() (detach func()) {
+	return attachThread(func() bool {
+		_, attached := JNIEnvAttach()
+		return attached
+	}, JniDetach)
 }
 
 func atoiOrZero(s string) int {
@@ -616,7 +612,6 @@ func init() {
 	// (android_threads.c:136-148). Wire the same bracket into the
 	// generic goroutine thread creators.
 	threadAttachHook = threadTrampolineAttach
-	threadDetachHook = threadTrampolineDetach
 }
 
 // AndroidBitmapDestroy — C: android_bitmap_destroy
