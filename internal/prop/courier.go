@@ -810,13 +810,24 @@ func subRefDec(s *Subscription) {
 	}
 }
 
-// subRefInc increments the subscription's refcount.
-// C: atomic_inc(&s->hps_refcount) in prop_get_notify
-func subRefInc(s *Subscription) {
+// subRefInc takes a subscription reference for a queued notification.
+// C: atomic_inc(&s->hps_refcount) in prop_get_notify, where prop_mutex keeps
+// an unsubscribe out. Here a notifier can run beside Unsubscribe, so it must
+// not revive a subscription that reached 0: that one has given its lock
+// manager reference back already and would give it back again.
+func subRefInc(s *Subscription) bool {
 	if s == nil {
-		return
+		return false
 	}
-	atomic.AddInt32(&s.refCount, 1)
+	for {
+		n := atomic.LoadInt32(&s.refCount)
+		if n <= 0 {
+			return false
+		}
+		if atomic.CompareAndSwapInt32(&s.refCount, n, n+1) {
+			return true
+		}
+	}
 }
 
 // notifySub dispatches a notification to a single subscriber.
@@ -834,10 +845,6 @@ func subRefInc(s *Subscription) {
 //     prop.refCount (keeps prop memory alive while notification pending)
 //  4. Enqueues the notification on the courier
 func notifySub(sub *Subscription, eventType EventType, prop *Prop, args ...any) {
-	if sub == nil || !sub.active.Load() {
-		return
-	}
-
 	// Extract extEvent for EventExtEvent (C: n->hpn_ext_event = e)
 	// The caller (SendExtEvent) is responsible for AddRef.
 	// notifySub transfers ownership to the Notification; it does NOT
@@ -847,6 +854,17 @@ func notifySub(sub *Subscription, eventType EventType, prop *Prop, args ...any) 
 		if e, ok := args[0].(ExtEvent); ok {
 			extEv = e
 		}
+	}
+	// The caller took a reference for this subscriber. It moves to the queued
+	// Notification; on every other path, the direct callback too, it ends here.
+	defer func() {
+		if extEv != nil {
+			extEv.Release()
+		}
+	}()
+
+	if sub == nil || !sub.active.Load() {
+		return
 	}
 
 	// C: non-INTERNAL subscriptions go through courier_enqueue0, which
@@ -868,6 +886,9 @@ func notifySub(sub *Subscription, eventType EventType, prop *Prop, args ...any) 
 			fullArgs = make([]any, len(args))
 			copy(fullArgs, args)
 		}
+		if !subRefInc(sub) {
+			return // unsubscribed meanwhile
+		}
 		n := &Notification{
 			sub:      sub,
 			event:    eventType,
@@ -877,17 +898,13 @@ func notifySub(sub *Subscription, eventType EventType, prop *Prop, args ...any) 
 		// FIX C: Transfer event ownership to Notification
 		// The Notification now owns the event reference (from SendExtEvent's AddRef).
 		// freeNotification will Release it after the callback returns.
-		if extEv != nil {
-			n.extEvent = extEv
-		}
+		n.extEvent, extEv = extEv, nil
 		// If the event carries a prop, hold a memory ref on it
 		// C: atomic_inc(&p->hp_refcount) in prop_build_notify_child
 		if prop != nil {
 			atomic.AddInt32(&prop.refCount, 1)
 			n.prop = prop
 		}
-		// Increment sub refcount (C: atomic_inc(&s->hps_refcount))
-		subRefInc(sub)
 		// C: prop_courier_enqueue → courier_enqueue0
 		courierEnqueue(sub, n)
 		return
@@ -897,13 +914,8 @@ func notifySub(sub *Subscription, eventType EventType, prop *Prop, args ...any) 
 	// C: PROP_SUB_INTERNAL path in prop_build_notify_value / prop_build_notify_child
 	// C: passes s->hps_user_int as last arg in all events
 	if sub.callback != nil {
-		// FIX E: For EventExtEvent, the framework owns the event reference.
-		// Release it after the callback returns (matching freeNotification
-		// behavior in courier mode). The callback receives a BORROWED ref
-		// and must NOT call Release.
-		if extEv != nil {
-			defer extEv.Release()
-		}
+		// For EventExtEvent the callback receives a BORROWED ref and must NOT
+		// call Release.
 		// Build full args: [prop?, ...args, userInt]
 		var fullArgs []any
 		if prop != nil {
@@ -952,8 +964,9 @@ func notifyVoidSub(sub *Subscription, prop *Prop) {
 			expedite: sub.expedite,
 		}
 		// No prop ref (n.prop stays nil)
-		subRefInc(sub)
-		courierEnqueue(sub, n)
+		if subRefInc(sub) {
+			courierEnqueue(sub, n)
+		}
 		return
 	}
 
