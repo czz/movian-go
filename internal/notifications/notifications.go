@@ -203,7 +203,8 @@ func NotifyDestroy(pm *propcore.PropManager, handle any) {
 // PopupDisplay — C: popup_display (notifications.c:191-212). Subscribes
 // a TRACK_DESTROY eventsink on p.eventSink, reparents p under
 // global.popups, and waits on a courier for the UI's event.
-func (nm *NotificationManager) PopupDisplay(p *propcore.Prop) *event.Event {
+func (nm *NotificationManager) PopupDisplay(p *propcore.Prop,
+	abort <-chan struct{}) *event.Event {
 	if nm == nil || p == nil {
 		return nil
 	}
@@ -240,6 +241,18 @@ func (nm *NotificationManager) PopupDisplay(p *propcore.Prop) *event.Event {
 	popups := nm.pm.Create("popups")
 	if nm.pm.SetParentEx(p, popups, nil, "") != 0 {
 		panic("popup root is a zombie")
+	}
+	if abort != nil {
+		done := make(chan struct{})
+		defer close(done)
+		go func() {
+			select {
+			case <-abort:
+				// Off the screen; EventDestroyed ends the wait below.
+				nm.pm.Destroy(p)
+			case <-done:
+			}
+		}()
 	}
 
 	// C: while(e == NULL) prop_courier_wait_and_dispatch(pc)
@@ -295,7 +308,7 @@ func (nm *NotificationManager) MessagePopup(message string, flags int, extra []s
 		nm.pm.CreateEx(p, "ok", nil, false, false).SetInt(1)
 	}
 
-	e := nm.PopupDisplay(p)
+	e := nm.PopupDisplay(p, nil)
 	nm.pm.Destroy(p)
 	p.Release()
 
@@ -349,7 +362,7 @@ func (nm *NotificationManager) TextDialog(message string, answer *string, flags 
 		nm.pm.CreateEx(p, "ok", nil, false, false).SetInt(1)
 	}
 
-	e := nm.PopupDisplay(p)
+	e := nm.PopupDisplay(p, nil)
 
 	if e != nil && e.IsAction(event.ACTION_OK) && answer != nil {
 		*answer = input.GetString()

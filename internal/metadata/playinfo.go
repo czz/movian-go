@@ -152,14 +152,17 @@ func (mm *MetadataManager) PlayInfoSetRestartPos(url string, posMs int64, unimpo
 }
 
 // PlayInfoGetRestartPos — C: playinfo_get_restartpos (playinfo.c:79-103)
-func (mm *MetadataManager) PlayInfoGetRestartPos(url string, title string, resumeMode int) int64 {
+// watch is the pipe's WatchPlayEnd, used only while the user is asked.
+// aborted: the play ended before the answer was taken; play nothing.
+func (mm *MetadataManager) PlayInfoGetRestartPos(url string, title string, resumeMode int,
+	watch func() (<-chan struct{}, func() bool)) (pos int64, aborted bool) {
 	if resumeMode == 0 { // VIDEO_RESUME_NO
-		return 0
+		return 0, false
 	}
 
-	pos := mm.kvstore.UrlOptGetInt64(url, kvstore.DomainSys, "restartposition", 0)
+	pos = mm.kvstore.UrlOptGetInt64(url, kvstore.DomainSys, "restartposition", 0)
 	if pos == 0 || resumeMode == 1 { // VIDEO_RESUME_YES
-		return pos
+		return pos, false
 	}
 
 	// VIDEO_RESUME_ASK: show the resume popup
@@ -170,10 +173,16 @@ func (mm *MetadataManager) PlayInfoGetRestartPos(url string, title string, resum
 	mm.pm.SetVEx(nil, p, "title", title)
 	mm.pm.SetVEx(nil, p, "position", int(pos/1000))
 
+	var end <-chan struct{}
+	ended := func() bool { return false }
+	if watch != nil {
+		end, ended = watch()
+	}
 	var e *event.Event
 	if nm := mm.nm; nm != nil {
-		e = nm.PopupDisplay(p)
+		e = nm.PopupDisplay(p, end)
 	}
+	aborted = ended()
 
 	if e == nil || !e.IsAction(event.ACTION_OK) {
 		pos = 0
@@ -183,7 +192,10 @@ func (mm *MetadataManager) PlayInfoGetRestartPos(url string, title string, resum
 	}
 	mm.pm.Destroy(p)
 	p.Release() // C: prop_ref_dec
-	return pos
+	if aborted {
+		return 0, true
+	}
+	return pos, false
 }
 
 // metadbItemPropDestroyed is called when the parent property is destroyed

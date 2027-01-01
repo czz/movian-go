@@ -213,6 +213,8 @@ type MediaPipe struct {
 	HandleEvent       func(mp *MediaPipe, opaque any, e *MediaEvent) int
 	HandleEventOpaque any
 
+	playEnd chan struct{} // see WatchPlayEnd
+
 	// C: mp_video_frame_opaque / mp_video_frame_deliver /
 	// mp_set_video_codec (media.h:226-228) and mp_seek_video_done
 	// (media.h:354)

@@ -217,7 +217,7 @@ func (k *Keyring) Lookup(id string, username, password, domain *string,
 		}
 
 		// C: event_t *e = popup_display(p)
-		e := k.notifyMgr.PopupDisplay(p)
+		e := k.notifyMgr.PopupDisplay(p, nil)
 
 		// C: prop_unsubscribe(remember_sub)
 		rememberSub.Unsubscribe()
