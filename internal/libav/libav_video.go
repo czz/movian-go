@@ -97,11 +97,3 @@ func AvFrameNbSamples(cptr unsafe.Pointer) int {
 	}
 	return int((*C.AVFrame)(cptr).nb_samples)
 }
-
-// AvFrameSampleRate — C: frame->sample_rate (audio decode probe).
-func AvFrameSampleRate(cptr unsafe.Pointer) int {
-	if cptr == nil {
-		return 0
-	}
-	return int((*C.AVFrame)(cptr).sample_rate)
-}

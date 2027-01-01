@@ -332,7 +332,7 @@ func enqueueBuffer(mp *mediacore.MediaPipe, mq *mediacore.MediaQueue,
 
 	if mq.DemuxerFlags&HLSQueueMerge != 0 {
 		if mq.LastDeqDTS != mediacore.PTSUnset &&
-			mb.DTS < mq.LastDeqDTS {
+			mb.DTS != mediacore.PTSUnset && mb.DTS < mq.LastDeqDTS {
 			// This frame has already been dequeued — drop packet and
 			// restart keyframe search
 			if isVideo {
@@ -347,7 +347,7 @@ func enqueueBuffer(mp *mediacore.MediaPipe, mq *mediacore.MediaQueue,
 		// Find first queued buf with DTS >= mb.DTS
 		bi := -1
 		for i, b := range mq.DataQueue {
-			if b.DTS != mediacore.PTSUnset && b.DTS >= mb.DTS {
+			if mb.DTS != mediacore.PTSUnset && b.DTS != mediacore.PTSUnset && b.DTS >= mb.DTS {
 				bi = i
 				break
 			}
@@ -369,7 +369,7 @@ func enqueueBuffer(mp *mediacore.MediaPipe, mq *mediacore.MediaQueue,
 		}
 		mq.DemuxerFlags &^= HLSQueueMerge
 		flush = true
-		if !mb.Flags.Keyframe {
+		if isVideo && !mb.Flags.Keyframe {
 			panic("mb_keyframe != 1 on queue merge")
 		}
 		hlsTrace(h, "%s queue merged at DTS %d",
